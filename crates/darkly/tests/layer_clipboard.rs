@@ -6,6 +6,7 @@
 //!
 //! Run with: `cargo test -p darkly --test layer_clipboard -- --test-threads=1`
 
+use darkly::document::SelectionMode;
 use darkly::engine::types::{LayerInfo, StrokeOp};
 use darkly::engine::DarklyEngine;
 use darkly::gpu::context::GpuContext;
@@ -149,4 +150,35 @@ fn rich_paste_rejects_malformed_json() {
     let mut sink = test_engine(32, 32);
     assert_eq!(sink.paste_layer_rich("not json", None), None);
     assert_eq!(sink.paste_layer_rich("{}", None), None);
+}
+
+/// REGRESSION: a rich copy that read nothing (its selection missed a
+/// partial-extent layer) left its metadata behind, and the next copy or cut
+/// of another node stamped the first layer's name, blend mode and mask onto
+/// its own pixels as a layer payload that Paste prefers.
+#[test]
+fn rich_copy_that_reads_nothing_does_not_leak_metadata_into_the_next_copy() {
+    let (w, h) = (64u32, 64u32);
+    let mut e = test_engine(w, h);
+    let base = e.paste_image(w, h, &[0, 0, 255, 255].repeat((w * h) as usize), 0, 0, None);
+    let partial = e.paste_image(16, 16, &[255, 0, 0, 255].repeat(256), 40, 40, None);
+    e.select_rect(0.0, 0.0, 16.0, 16.0, SelectionMode::Replace, false, 0.0);
+    e.render(0.0);
+    e.test_flush_readbacks();
+
+    e.copy_layer_rich(partial);
+    e.test_flush_readbacks();
+    assert!(
+        e.poll_copy_result().is_none(),
+        "the selection misses the layer"
+    );
+
+    e.cut(base);
+    e.test_flush_readbacks();
+    assert!(e.poll_copy_result().is_some(), "the cut produced a clip");
+    assert_eq!(
+        e.poll_copy_rich_result(),
+        None,
+        "a plain cut carries no layer payload"
+    );
 }

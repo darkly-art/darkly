@@ -43,6 +43,8 @@ hotkeys:
   paste:
     - $mod+KeyV
     - F4
+  # copyMerged: intentionally unbound. CSP documents no default for copying
+  # the merged image [M].
   # pasteInPlace: intentionally unbound. CSP's Ctrl+Shift+V is "Paste to shown
   # position", which centers the image [P]; Darkly's pasteInPlace keeps the
   # original position, the opposite meaning.

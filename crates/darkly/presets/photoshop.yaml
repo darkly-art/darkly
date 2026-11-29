@@ -15,6 +15,9 @@ hotkeys:
   # GIMP differs.
   redo: $mod+Shift+KeyZ
   pasteInPlace: $mod+Shift+KeyV
+  # Darkly fallback: Krita (copy_merged) and GIMP (edit-copy-visible) both
+  # bind this chord.
+  copyMerged: $mod+Shift+KeyC
   # Photoshop binds Edit > Preferences to Ctrl+K (Cmd+K on macOS).
   openSettings: $mod+KeyK
   # mirrorViewH: intentionally unbound. Photoshop has no native mirror-

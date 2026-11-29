@@ -114,10 +114,12 @@ pub(crate) struct FilterPreview {
     pub mask: Option<wgpu::Texture>,
 }
 
-/// Deferred copy/cut: waiting for selection CPU cache to be populated.
-pub(crate) struct PendingCopy {
-    pub layer_id: LayerId,
-    pub is_cut: bool,
+/// One copy, cut or rich copy: what it reads, and the layer metadata its
+/// clip is promoted to a `LayerClipboard` with, if any. Travels with the copy
+/// from request to completion, deferred or not.
+pub(crate) struct CopyRequest {
+    pub source: clipboard::CopySource,
+    pub rich: Option<RichCopyMetadata>,
 }
 
 /// Layer metadata snapshot captured at `copy_layer_rich` time. Combined with
@@ -171,7 +173,7 @@ pub(crate) enum ReadbackContext {
         snapshot: crate::gpu::region_store::Snapshot,
     },
     ColorPick,
-    /// Readback of the part of a node a copy or cut reads; the completion
+    /// Readback of the part of a copy's source it reads; the completion
     /// handler projects it into the clip over the plane rect `region`.
     Copy {
         region: crate::coord::CanvasRect,
@@ -180,6 +182,8 @@ pub(crate) enum ReadbackContext {
         /// The selection over `region` at copy time, scaling the clip's
         /// coverage.
         selection: Option<Vec<u8>>,
+        /// The request's layer metadata, as `CopyRequest::rich`.
+        rich: Option<RichCopyMetadata>,
     },
     MagicWand {
         was_active: bool,
@@ -656,16 +660,12 @@ pub struct DarklyEngine {
     /// Active live destructive-filter preview (the non-dimming modal), if any.
     pub(crate) filter_preview: Option<FilterPreview>,
     /// Pending copy/cut waiting for selection CPU cache.
-    pub(crate) pending_copy: Option<PendingCopy>,
+    pub(crate) pending_copy: Option<CopyRequest>,
 
     // --- Async readback ---
     pub(crate) readbacks: ReadbackScheduler<ReadbackContext>,
     /// Completed copy result: picked up by the frontend on the next poll.
     pub(crate) pending_copy_result: Option<ClipboardExport>,
-    /// Metadata snapshot captured at `copy_layer_rich` time. When the async
-    /// pixel readback completes, this snapshot is combined with the pixels
-    /// to build a `LayerClipboard` and stash it in `pending_layer_clip`.
-    pub(crate) pending_rich_metadata: Option<RichCopyMetadata>,
     /// Completed rich-copy result, ready for the frontend to drain. Holds
     /// the JSON-serialised `LayerClipboard` for transmission via the
     /// system clipboard's `web application/x-darkly-layer` custom MIME.
@@ -860,7 +860,6 @@ impl DarklyEngine {
             pending_copy: None,
             readbacks: ReadbackScheduler::new(),
             pending_copy_result: None,
-            pending_rich_metadata: None,
             pending_layer_clip: None,
             last_picked_color: [0, 0, 0, 0],
             pending_export_result: None,
@@ -1248,12 +1247,7 @@ impl DarklyEngine {
     /// assert that a steady frame stays quiescent.
     #[cfg(any(test, feature = "testing"))]
     pub fn test_render_offscreen(&mut self) -> bool {
-        self.compositor.render_offscreen(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &mut self.doc,
-            self.isolated_node,
-        )
+        self.refresh_composite()
     }
 
     /// Blocking readback of the root composited canvas. For test assertions
@@ -1262,12 +1256,7 @@ impl DarklyEngine {
     /// compositor (no surface to present to).
     #[cfg(any(test, feature = "testing"))]
     pub fn test_readback_canvas(&mut self) -> Vec<u8> {
-        self.compositor.render_offscreen(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &mut self.doc,
-            self.isolated_node,
-        );
+        self.refresh_composite();
         let texture = self.compositor.composited_texture();
         let w = self.compositor.canvas_width();
         let h = self.compositor.canvas_height();

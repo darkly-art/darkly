@@ -78,9 +78,9 @@ beforeEach(() => {
 withApi(engine);
 
 describe('clipboard action registration', () => {
-    it('registers copy, cut, paste, and pasteInPlace', () => {
+    it('registers copy, copyMerged, cut, paste, and pasteInPlace', () => {
         registerClipboardActions();
-        for (const id of ['copy', 'cut', 'paste', 'pasteInPlace']) {
+        for (const id of ['copy', 'copyMerged', 'cut', 'paste', 'pasteInPlace']) {
             expect(actions.get(id), id).toBeDefined();
         }
     });
@@ -109,6 +109,43 @@ describe('copy/cut send the layer id under the `id` field (not `layer_id`)', () 
         actions.get('copy')!.handler({});
         expect(engine.post).not.toHaveBeenCalled();
     });
+});
+
+describe('copyMerged', () => {
+    it('posts copy_merged and needs no active layer', () => {
+        registerClipboardActions();
+        fakeApp.activeLayerId = null;
+        actions.get('copyMerged')!.handler({});
+        expect(engine.post).toHaveBeenCalledWith('copy_merged');
+        expect(fakeApp.awaitReadback).toHaveBeenCalledWith('copy', expect.any(Function));
+    });
+});
+
+describe('a landed copy reaches the system clipboard', () => {
+    const clip = { rgba: new Uint8Array(4), width: 1, height: 1, offset_x: 0, offset_y: 0 };
+
+    async function landCopy(id: string, rich: string | null) {
+        const { copyToSystemClipboard } = await import('../../clipboard');
+        vi.mocked(copyToSystemClipboard).mockClear();
+        fakeApp.awaitReadback.mockImplementationOnce(() => Promise.resolve(clip));
+        engine.send.mockImplementation(async (kind: string) =>
+            kind === 'poll_copy_rich_result' ? rich : null,
+        );
+        registerClipboardActions();
+        await actions.get(id)!.handler({});
+        await vi.waitFor(() => expect(copyToSystemClipboard).toHaveBeenCalledTimes(1));
+        return vi.mocked(copyToSystemClipboard).mock.calls[0];
+    }
+
+    for (const id of ['copy', 'copyMerged']) {
+        it(`${id} hands over the layer payload when the copy produced one`, async () => {
+            expect(await landCopy(id, '{"layer":1}')).toEqual([clip.rgba, 1, 1, '{"layer":1}']);
+        });
+
+        it(`${id} hands over the PNG only when it did not`, async () => {
+            expect(await landCopy(id, null)).toEqual([clip.rgba, 1, 1, undefined]);
+        });
+    }
 });
 
 // Regression: paste-in-place special-cased a mask target onto the committed
