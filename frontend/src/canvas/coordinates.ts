@@ -52,3 +52,29 @@ export function screenToCanvas(
         y: m[3] * buf_x + m[4] * buf_y + m[5],
     };
 }
+
+/** The viewport center in client CSS coordinates. */
+export function viewportCenter(canvasEl: HTMLCanvasElement): { x: number; y: number } {
+    const rect = canvasEl.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+}
+
+/**
+ * The pan (CSS px) that puts plane point `plane` under client point `client`
+ * at the current zoom, rotation and mirror. Pan is the last step of the view
+ * transform, a pure screen-space translation (`ViewTransform::
+ * from_pan_zoom_rotate`), so the answer is the current pan plus the gap
+ * between where the point lands now and where it belongs. Writes nothing.
+ */
+export function panPinning(
+    plane: { x: number; y: number },
+    client: { x: number; y: number },
+    canvasEl: HTMLCanvasElement,
+): { x: number; y: number } {
+    const rect = canvasEl.getBoundingClientRect();
+    const at = canvasToScreen(plane.x, plane.y, canvasEl);
+    return {
+        x: app.panX + client.x - rect.left - at.x,
+        y: app.panY + client.y - rect.top - at.y,
+    };
+}

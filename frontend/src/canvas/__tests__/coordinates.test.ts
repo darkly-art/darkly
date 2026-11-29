@@ -6,14 +6,16 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // (the construction math is covered by the Rust `gpu::view` tests). Packing:
 // `[screen→plane (6), plane→screen (6)]`, each row-major `[m00,m01,m02,m10,m11,m12]`.
 const { fakeApp } = vi.hoisted(() => {
-    const fakeApp: { viewMatrices: Float32Array } = {
+    const fakeApp: { viewMatrices: Float32Array; panX: number; panY: number } = {
         viewMatrices: new Float32Array([1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0]),
+        panX: 0,
+        panY: 0,
     };
     return { fakeApp };
 });
 vi.mock('../../state/app.svelte', () => ({ app: fakeApp }));
 
-import { screenToCanvas, canvasToScreen } from '../coordinates';
+import { screenToCanvas, canvasToScreen, panPinning, viewportCenter } from '../coordinates';
 
 function fakeCanvas(cssW = 100, cssH = 100, dpr = 1, left = 0, top = 0): HTMLCanvasElement {
     return {
@@ -40,6 +42,8 @@ function scaleTranslateMatrices(s: number, tx: number, ty: number): Float32Array
 beforeEach(() => {
     vi.stubGlobal('window', { devicePixelRatio: 1 });
     fakeApp.viewMatrices = new Float32Array([1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0]);
+    fakeApp.panX = 0;
+    fakeApp.panY = 0;
 });
 
 describe('screen/canvas coordinate transforms (matvec over app.viewMatrices)', () => {
@@ -88,5 +92,36 @@ describe('screen/canvas coordinate transforms (matvec over app.viewMatrices)', (
         const s = canvasToScreen(100, 80, el);
         expect(s.x).toBeCloseTo(50, 4);
         expect(s.y).toBeCloseTo(40, 4);
+    });
+});
+
+describe('panPinning / viewportCenter', () => {
+    it('viewportCenter honors the element offset', () => {
+        const c = viewportCenter(fakeCanvas(200, 100, 1, 10, 5));
+        expect(c).toEqual({ x: 110, y: 55 });
+    });
+
+    it('keeps the pan when the plane point is already under the client point', () => {
+        vi.stubGlobal('window', { devicePixelRatio: 2 });
+        fakeApp.viewMatrices = scaleTranslateMatrices(3, 50, -20);
+        fakeApp.panX = 7;
+        fakeApp.panY = -4;
+        const el = fakeCanvas(100, 100, 2, 10, 5);
+        const plane = screenToCanvas(60, 45, el);
+        const pan = panPinning(plane, { x: 60, y: 45 }, el);
+        expect(pan.x).toBeCloseTo(7, 4);
+        expect(pan.y).toBeCloseTo(-4, 4);
+    });
+
+    it('shifts the pan by exactly the gap to the target client point', () => {
+        vi.stubGlobal('window', { devicePixelRatio: 2 });
+        fakeApp.viewMatrices = scaleTranslateMatrices(3, 50, -20);
+        fakeApp.panX = 7;
+        fakeApp.panY = -4;
+        const el = fakeCanvas(100, 100, 2, 10, 5);
+        const plane = screenToCanvas(60, 45, el);
+        const pan = panPinning(plane, { x: 75, y: 30 }, el);
+        expect(pan.x).toBeCloseTo(7 + 15, 4);
+        expect(pan.y).toBeCloseTo(-4 - 15, 4);
     });
 });
