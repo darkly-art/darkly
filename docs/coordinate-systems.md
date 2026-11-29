@@ -49,6 +49,9 @@ The invariant: **`plane = window_local + canvas_origin`**.
   (and the `WindowPoint`/`CanvasPoint` equivalents).
 - screen ↔ plane: `ViewTransform::screen_to_plane` (Rust) / `app.viewMatrices` (JS, via
   `coordinates.ts`).
+- keeping a plane point under a screen point while zoom, rotation or mirror
+  changes: `panPinning` (`coordinates.ts`), applied through the `StillPoint` /
+  `pin` helpers in `canvas/navigation.svelte.ts`.
 - layer ↔ plane: `LayerTexture::layer_to_canvas` / `canvas_to_layer_rect`, and
   `canvas_to_layer_affine` for renderers that draw through a transform (Vello).
 - reference ↔ plane: `BrushGraphRunner::dpi_factor` / `EvalContext::dpi_factor`

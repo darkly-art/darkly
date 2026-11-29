@@ -544,4 +544,35 @@ mod tests {
             );
         }
     }
+
+    /// The JS still-point pivot (`panPinning` in `frontend/src/canvas/
+    /// coordinates.ts`) relies on pan being a pure screen-space translation:
+    /// with pan `(dx, dy)`, `compute_view_matrices`' plane→screen output is the
+    /// pan-zero output shifted by exactly `(dx, dy)`, whatever the zoom,
+    /// rotation, mirror and canvas origin.
+    #[test]
+    fn pan_is_a_pure_screen_translation() {
+        let (sw, sh, cw, ch) = (1600.0, 1200.0, 3000.0, 2000.0);
+        let (dx, dy) = (1500.0, -1200.0);
+        for &(zoom, rot, mir, ox, oy) in &[
+            (1.0, 0.0, false, 0.0, 0.0),
+            (8.0, 0.3, false, 120.0, -80.0),
+            (0.25, -2.2, true, -40.0, 60.0),
+        ] {
+            let at = |pan_x: f32, pan_y: f32, px: f32, py: f32| {
+                let m = compute_view_matrices(pan_x, pan_y, zoom, rot, mir, sw, sh, ox, oy, cw, ch);
+                (m[6] * px + m[7] * py + m[8], m[9] * px + m[10] * py + m[11])
+            };
+            for &(px, py) in &[(0.0, 0.0), (1234.0, 567.0), (-300.0, 2500.0)] {
+                let (x0, y0) = at(0.0, 0.0, px, py);
+                let (x1, y1) = at(dx, dy, px, py);
+                assert!(
+                    (x1 - x0 - dx).abs() < 0.05 && (y1 - y0 - dy).abs() < 0.05,
+                    "pan moved ({px},{py}) by ({}, {}) at zoom {zoom} rot {rot} mirror {mir}",
+                    x1 - x0,
+                    y1 - y0,
+                );
+            }
+        }
+    }
 }

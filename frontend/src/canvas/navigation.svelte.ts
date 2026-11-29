@@ -6,6 +6,7 @@ import {
     CARDINAL_ANGLE_RAD,
     CARDINAL_TOL_RAD,
 } from '../lib/angle';
+import { panPinning, screenToCanvas, viewportCenter } from './coordinates';
 
 type NavMode = 'none' | 'pan' | 'rotate' | 'zoom';
 
@@ -20,6 +21,27 @@ function hasModifier(e: PointerEvent | WheelEvent, mod: string): boolean {
     return e.altKey;
 }
 
+type Point = { x: number; y: number };
+
+/** A plane point and the client point it stays under while the view changes
+ *  (Krita's `KoViewTransformStillPoint`). Every zoom, rotation and mirror
+ *  change pivots on one, so none of them depends on where the transform's own
+ *  pivot (the canvas center) happens to be on screen. */
+export interface StillPoint { plane: Point; screen: Point }
+
+/** The still point for whatever plane point is under client point `screen`. */
+export function stillAt(screen: Point, el: HTMLCanvasElement): StillPoint {
+    return { plane: screenToCanvas(screen.x, screen.y, el), screen };
+}
+
+/** Re-pan so `sp.plane` sits under client point `screen` (by default the
+ *  point it was taken at). Call after changing zoom, rotation or mirror. */
+export function pin(sp: StillPoint, el: HTMLCanvasElement, screen: Point = sp.screen) {
+    const pan = panPinning(sp.plane, screen, el);
+    app.panX = pan.x;
+    app.panY = pan.y;
+}
+
 class NavigationState {
     mode = $state<NavMode>('none');
     private startX = 0;
@@ -29,8 +51,8 @@ class NavigationState {
     private startRotation = 0;
     private startZoom = 0;
     private startAngle = 0;
-    private centerX = 0;
-    private centerY = 0;
+    /** Pivot of the drag rotate or drag zoom in flight: the viewport center. */
+    private still: StillPoint | null = null;
 
     /** Track whether the navigation trigger key is held */
     spaceHeld = $state(false);
@@ -82,7 +104,7 @@ class NavigationState {
         }
     }
 
-    onPointerDown(e: PointerEvent, canvasEl?: HTMLCanvasElement): boolean {
+    onPointerDown(e: PointerEvent, canvasEl: HTMLCanvasElement): boolean {
         if (!this.spaceHeld) return false;
 
         const zoom = config.get('hotkeys.nav.zoom') as string;
@@ -103,22 +125,21 @@ class NavigationState {
         this.startRotation = app.rotation;
         this.startZoom = app.zoom;
 
-        // For Krita-style angular rotation: measure angle from the on-screen
-        // position of the canvas center, which is element-center + pan.
-        if (this.mode === 'rotate' && canvasEl) {
-            const rect = canvasEl.getBoundingClientRect();
-            this.centerX = rect.left + rect.width / 2 + app.panX;
-            this.centerY = rect.top + rect.height / 2 + app.panY;
+        // Drag rotate and drag zoom pivot on the viewport center (Krita
+        // `KisRotateCanvasAction`, GIMP `gimp_display_shell_rotate_drag`), and
+        // rotation measures the cursor's sweep around that same point.
+        if (this.mode === 'rotate' || this.mode === 'zoom') {
+            this.still = stillAt(viewportCenter(canvasEl), canvasEl);
             this.startAngle = Math.atan2(
-                e.clientY - this.centerY,
-                e.clientX - this.centerX,
+                e.clientY - this.still.screen.y,
+                e.clientX - this.still.screen.x,
             );
         }
 
         return true; // consumed: don't dispatch to tool
     }
 
-    onPointerMove(e: PointerEvent, canvasEl?: HTMLCanvasElement) {
+    onPointerMove(e: PointerEvent, canvasEl: HTMLCanvasElement) {
         if (this.mode === 'none') return;
 
         const dx = e.clientX - this.startX;
@@ -130,28 +151,24 @@ class NavigationState {
                 app.panY = this.startPanY + dy;
                 break;
             case 'rotate': {
-                // Krita-style: angular rotation around the canvas center.
+                const still = this.still!;
                 const curAngle = Math.atan2(
-                    e.clientY - this.centerY,
-                    e.clientX - this.centerX,
+                    e.clientY - still.screen.y,
+                    e.clientX - still.screen.x,
                 );
                 const raw = this.startRotation - (curAngle - this.startAngle);
                 app.rotation = this.snapCanvasRotation(
                     raw,
                     hasModifier(e, config.get('hotkeys.nav.rotateSnap') as string),
                 );
-            }
+                pin(still, canvasEl);
                 break;
-            case 'zoom': {
+            }
+            case 'zoom':
                 // Drag down = zoom in, drag up = zoom out. Exponential scaling.
-                const newZoom = this.startZoom * Math.pow(2, -dy / 150);
-                // Adjust pan so the viewport center stays fixed.
-                // panX_new = panX_old * newZoom / oldZoom
-                app.panX = this.startPanX * newZoom / this.startZoom;
-                app.panY = this.startPanY * newZoom / this.startZoom;
-                app.zoom = newZoom;
+                app.zoom = this.startZoom * Math.pow(2, -dy / 150);
+                pin(this.still!, canvasEl);
                 break;
-            }
         }
     }
 
@@ -244,28 +261,19 @@ class NavigationState {
         const curDist = Math.hypot(cur2.x - cur1.x, cur2.y - cur1.y);
         const curAngle = Math.atan2(cur2.y - cur1.y, cur2.x - cur1.x);
 
-        // Combined pan + zoom: pivot around the gesture midpoint so the
-        // canvas point between the two fingers stays pinned there.
-        // Compute from pre-mutation state to avoid order-dependent drift.
-        const rect = canvasEl.getBoundingClientRect();
+        // Pan, zoom and rotate all pivot on the gesture midpoint: the plane
+        // point between the fingers before the move ends up between them after.
+        const still = stillAt({ x: prevCx, y: prevCy }, canvasEl);
         if (prevDist > 1) {
-            const zoomFactor = curDist / prevDist;
-            const newZoom = Math.max(0.01, Math.min(100, app.zoom * zoomFactor));
-            const ratio = 1 - newZoom / app.zoom;
-            const midX = prevCx - rect.left;
-            const midY = prevCy - rect.top;
-            app.panX += ratio * (midX - rect.width / 2 - app.panX) + (curCx - prevCx);
-            app.panY += ratio * (midY - rect.height / 2 - app.panY) + (curCy - prevCy);
-            app.zoom = newZoom;
-        } else {
-            app.panX += curCx - prevCx;
-            app.panY += curCy - prevCy;
+            app.zoom = Math.max(0.01, Math.min(100, app.zoom * curDist / prevDist));
         }
 
         // Rotation: accumulate the angular delta on the unsnapped raw, then
         // snap for display. No Alt on touch: cardinal detent only.
         this.rawRotation -= curAngle - prevAngle;
         app.rotation = this.snapCanvasRotation(this.rawRotation, false);
+
+        pin(still, canvasEl, { x: curCx, y: curCy });
     }
 
     onTouchPointerUp(e: PointerEvent) {
@@ -292,16 +300,9 @@ class NavigationState {
             const newZoom = Math.max(0.01, Math.min(100, app.zoom * factor));
 
             // Zoom centered on cursor: keep the point under the cursor fixed.
-            const rect = canvasEl.getBoundingClientRect();
-            const cursorX = e.clientX - rect.left;
-            const cursorY = e.clientY - rect.top;
-            const pivotX = rect.width / 2 + app.panX;
-            const pivotY = rect.height / 2 + app.panY;
-            const ratio = 1 - newZoom / app.zoom;
-
-            app.panX += (cursorX - pivotX) * ratio;
-            app.panY += (cursorY - pivotY) * ratio;
+            const still = stillAt({ x: e.clientX, y: e.clientY }, canvasEl);
             app.zoom = newZoom;
+            pin(still, canvasEl);
         } else {
             // Pan (two-finger scroll on trackpad, or mouse scroll wheel)
             const sens = config.number('nav.panSensitivity', 0.5);
