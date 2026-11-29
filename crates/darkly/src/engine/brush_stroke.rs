@@ -394,23 +394,11 @@ impl DarklyEngine {
         if sample_merged {
             // Merged freezes the root composite, so make sure it is fresh
             // (a no-op when clean).
-            self.compositor.render_offscreen(
-                &self.gpu.device,
-                &self.gpu.queue,
-                &mut self.doc,
-                self.isolated_node,
-            );
+            self.refresh_composite();
         }
         let canvas_rect = self.doc.canvas_rect();
         let source = if sample_merged {
-            // The composite cache is straight-alpha Rgba8Unorm with content
-            // at the top-left, exactly canvas-window-sized.
-            Some(GpuPaintTarget::from_canvas_texture(
-                self.compositor.composited_texture(),
-                self.compositor.composited_view(),
-                wgpu::TextureFormat::Rgba8Unorm,
-                canvas_rect,
-            ))
+            Some(self.compositor.composite_target(canvas_rect))
         } else {
             // Pinned layer, validated document-side first: the document is
             // authoritative, and layer removal is orphan-keep (the entity

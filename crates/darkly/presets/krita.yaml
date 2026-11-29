@@ -17,6 +17,8 @@ hotkeys:
   # gimp/app/actions/edit-actions.c), so each value is pinned per-overlay.
   redo: $mod+Shift+KeyZ
   pasteInPlace: $mod+Shift+KeyV
+  # Krita's copy_merged is Ctrl+Shift+C (krita/krita/kritamenu.action).
+  copyMerged: $mod+Shift+KeyC
   # Krita has no native Preferences hotkey. Fall through to Darkly's
   # macOS-convention pick; users can rebind via the settings UI.
   openSettings: $mod+Comma

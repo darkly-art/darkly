@@ -8,6 +8,7 @@ use crate::gpu::effect_layers::EffectInstance;
 use crate::gpu::histogram::HistogramPass;
 use crate::gpu::layer_content::{ContentBackends, LayerContent};
 use crate::gpu::overlay::ToolOverlay;
+use crate::gpu::paint_target::GpuPaintTarget;
 use crate::gpu::revisions::{Revisions, Tick};
 use crate::gpu::screen_run::ScreenRun;
 use crate::gpu::view::{PixelFilter, ViewTransform, DEFAULT_WORKSPACE_BG};
@@ -2693,6 +2694,17 @@ impl Compositor {
     /// snapshot) without creating a fresh view per use.
     pub fn composited_view(&self) -> &wgpu::TextureView {
         self.group_state[&self.root_id].output_view()
+    }
+
+    /// The root composite as a paint target: straight-alpha, exactly
+    /// window-sized, its texel (0, 0) at the plane position of `canvas`.
+    pub fn composite_target(&self, canvas: CanvasRect) -> GpuPaintTarget<'_> {
+        GpuPaintTarget::from_canvas_texture(
+            self.composited_texture(),
+            self.composited_view(),
+            self.accum_format(),
+            canvas,
+        )
     }
 
     /// The present bind group for the half the root's composite currently

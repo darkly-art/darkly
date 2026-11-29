@@ -13,6 +13,9 @@ hotkeys:
   # GIMP's edit-paste-in-place is <primary><alt>V (NOT <shift>V).
   # See gimp/app/actions/edit-actions.c.
   pasteInPlace: $mod+Alt+KeyV
+  # GIMP's edit-copy-visible is <primary><shift>C.
+  # See gimp/app/actions/edit-actions.c.
+  copyMerged: $mod+Shift+KeyC
   # GIMP binds file-open-as-link-layers ("Open as Link Layer…", the direct
   # analogue of placing a smart object) to <primary><alt><shift>O, beside
   # file-open <primary>O and file-open-as-layers <primary><alt>O. See

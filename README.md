@@ -119,7 +119,7 @@ For a feature to count, it must be:
 - [x] Open image from file
 - [x] Save / Open native `.darkly` document
 - [x] Export to PNG / JPEG / WebP file
-- [x] Clipboard copy / cut / paste
+- [x] Clipboard copy / cut / paste, copy merged
 - [ ] Documentation
 
 ### Important: expected for serious work

@@ -228,6 +228,19 @@ impl DarklyEngine {
             .unwrap_or_else(|| vec![0u8; (width * height * 4) as usize])
     }
 
+    /// Bring the root composite up to date with the document before reading
+    /// it, even when no surface present has run since the last mutation
+    /// (headless, tests, a backgrounded tab). A no-op when the compositor is
+    /// clean; returns whether it did any work.
+    pub(crate) fn refresh_composite(&mut self) -> bool {
+        self.compositor.render_offscreen(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &mut self.doc,
+            self.isolated_node,
+        )
+    }
+
     /// Kick off an async GPU readback for a thumbnail of any node by id,
     /// if one isn't already pending. Format is derived from the node's
     /// GPU texture; callers don't dispatch on layer-vs-filter.
@@ -370,8 +383,9 @@ impl DarklyEngine {
                 region,
                 extent,
                 selection,
+                rich,
             } => {
-                self.complete_copy(region, extent, selection, pixels);
+                self.complete_copy(region, extent, selection, rich, pixels);
             }
             ReadbackContext::MagicWand {
                 was_active,
@@ -409,7 +423,7 @@ impl DarklyEngine {
                 // Resume deferred operations that were waiting for
                 // selection cpu_cache / pixel_bounds.
                 if let Some(pc) = self.pending_copy.take() {
-                    self.start_copy_readback(pc.layer_id, pc.is_cut);
+                    self.start_copy_readback(pc);
                 }
                 if self.selection_pixel_bounds().is_some() {
                     if let Some(pt) = self.pending_transform.take() {

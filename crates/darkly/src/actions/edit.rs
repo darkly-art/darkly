@@ -26,6 +26,12 @@ const ACTIONS: &[ActionDef] = &[
         icon: "fa6-solid:copy",
     },
     ActionDef {
+        id: "copyMerged",
+        display_name: "Copy Merged",
+        description: "Copy what every visible layer shows, within the selection, to the clipboard.",
+        icon: "fa6-solid:layer-group",
+    },
+    ActionDef {
         id: "paste",
         display_name: "Paste",
         description: "Paste an image or layer from the clipboard.",

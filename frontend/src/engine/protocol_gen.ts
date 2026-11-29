@@ -1185,6 +1185,7 @@ export type RequestKind =
     | 'convert_layer_to_smart_object'
     | 'copy'
     | 'copy_layer_rich'
+    | 'copy_merged'
     | 'crop_to_selection'
     | 'cut'
     | 'discard_edit_session'
@@ -1398,6 +1399,7 @@ export const REQUEST_KINDS: readonly RequestKind[] = [
     'convert_layer_to_smart_object',
     'copy',
     'copy_layer_rich',
+    'copy_merged',
     'crop_to_selection',
     'cut',
     'discard_edit_session',
@@ -1619,6 +1621,7 @@ export interface EngineApi {
     convertLayerToSmartObject(req: ConvertLayerToSmartObjectReq): Promise<number>;
     copy(req: CopyReq): Promise<ClipboardExport | null>;
     copyLayerRich(req: CopyLayerRichReq): void;
+    copyMerged(): void;
     cropToSelection(): void;
     cut(req: CutReq): Promise<ClipboardExport | null>;
     discardEditSession(): Promise<boolean>;
@@ -1834,6 +1837,7 @@ export function makeApi(t: Transport): EngineApi {
         convertLayerToSmartObject: (req) => t.request('convert_layer_to_smart_object', req),
         copy: (req) => t.request('copy', req),
         copyLayerRich: (req) => t.postFF('copy_layer_rich', req),
+        copyMerged: () => t.postFF('copy_merged'),
         cropToSelection: () => t.postFF('crop_to_selection'),
         cut: (req) => t.request('cut', req),
         discardEditSession: () => t.request('discard_edit_session'),

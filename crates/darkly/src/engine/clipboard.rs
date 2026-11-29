@@ -4,13 +4,14 @@ use darkly_macros::handlers;
 
 use super::rendering::commit_undo_region;
 use super::types::ClipboardExport;
-use super::{DarklyEngine, PendingCopy, ReadbackContext, RichCopyMask, RichCopyMetadata};
+use super::{CopyRequest, DarklyEngine, ReadbackContext, RichCopyMask, RichCopyMetadata};
 use crate::clipboard::{
     Clipboard, ClipboardRect, ImageClip, LayerClipboard, MaskClipboard,
     LAYER_CLIPBOARD_SCHEMA_VERSION,
 };
-use crate::document::PixelTransformBoundsPolicy;
+use crate::document::{Document, PixelTransformBoundsPolicy};
 use crate::gpu::blend_mode;
+use crate::gpu::compositor::Compositor;
 use crate::gpu::layer_readback::{self, LayerReadbackExtent};
 use crate::gpu::paint_target::GpuPaintTarget;
 use crate::layer::{Layer, LayerId};
@@ -30,18 +31,22 @@ impl DarklyEngine {
         if self.doc.layer(id).is_none() && !self.doc.is_filter(id) {
             return None;
         }
-
-        if self.has_selection() && self.selection_cpu_cache().is_none() {
-            // Selection cache not ready: defer until SelectionReadback completes.
-            self.pending_copy = Some(PendingCopy {
-                layer_id: id,
-                is_cut: false,
-            });
-            return None;
-        }
-
-        self.start_copy_readback(id, false);
+        self.start_copy_readback(CopyRequest {
+            source: CopySource::Node { id, cut: false },
+            rich: None,
+        });
         None
+    }
+
+    /// Copy the canvas as every visible layer composites it, clipped to the
+    /// selection, to the clipboard as an image. Fire-and-forget like
+    /// `copy_layer_rich`: the pixels land on `poll_copy_result`.
+    #[handler]
+    pub fn copy_merged(&mut self) {
+        self.start_copy_readback(CopyRequest {
+            source: CopySource::Merged,
+            rich: None,
+        });
     }
 
     /// Poll for a completed copy result. Returns the ClipboardExport once the
@@ -51,73 +56,67 @@ impl DarklyEngine {
         self.pending_copy_result.take()
     }
 
-    /// Start the readback for copy (or cut).
+    /// Start the readback for a copy, cut or rich copy.
     ///
-    /// The clip is the node's content over the copied region (the selection's
-    /// bounds, or the window), built on the CPU by
+    /// With a selection whose CPU cache has not landed yet, the request waits
+    /// in `pending_copy` and resumes here on `SelectionReadback`.
+    ///
+    /// The clip is the source's content over the copied region (the
+    /// selection's bounds, or the window), built on the CPU by
     /// [`LayerReadbackExtent::clip_rgba`] once the readback lands, with the
-    /// selection scaling its coverage. A node whose transform extraction spans
-    /// its whole document extent (a mask, whose white past its texture is
-    /// content) carries the whole region; any other node carries only what its
-    /// texture holds.
+    /// selection scaling its coverage. See [`CopySource::carries_uncovered`]
+    /// for how much of the region a source carries.
     ///
     /// A cut erases the node in the same submit, after the read: through the
     /// selection (`node.a *= 1 - sel`) with a whole-node undo snapshot, or the
     /// whole node without one.
-    pub(crate) fn start_copy_readback(&mut self, layer_id: LayerId, is_cut: bool) {
+    pub(crate) fn start_copy_readback(&mut self, req: CopyRequest) {
+        if self.has_selection() && self.selection_cpu_cache().is_none() {
+            self.pending_copy = Some(req);
+            return;
+        }
+        let CopyRequest { source, rich } = req;
+        source.prepare(self);
+
         let canvas_w = self.doc.width;
         let canvas_h = self.doc.height;
         let canvas_origin = self.doc.canvas_origin;
 
-        let Some((node_extent, format)) = self
-            .compositor
-            .node_texture(layer_id)
+        let Some((source_extent, format)) = source
+            .target(&self.compositor, self.doc.canvas_rect())
             .map(|t| (t.canvas_extent(), t.format()))
         else {
             return;
         };
 
-        // Compute copy region from selection bounds (or full canvas).
-        let region = match self.copy_region_from_selection(canvas_w, canvas_h) {
-            Some(r) => r,
-            None => {
-                // Selection bounds unknown: defer.
-                self.pending_copy = Some(PendingCopy { layer_id, is_cut });
-                return;
-            }
-        };
-        let [rx, ry, rw, rh] = region;
+        let [rx, ry, rw, rh] = self.copy_region_from_selection(canvas_w, canvas_h);
         if rw == 0 || rh == 0 {
             return;
         }
         let region_plane = crate::coord::WindowRect::from_xywh(rx as i32, ry as i32, rw, rh)
             .to_canvas(canvas_origin);
-        let carries_uncovered = self
-            .doc
-            .pixel_transform_semantics(layer_id)
-            .is_some_and(|s| s.bounds_policy == PixelTransformBoundsPolicy::DocumentExtent);
-        let clip = if carries_uncovered {
+        let clip = if source.carries_uncovered(&self.doc) {
             region_plane
         } else {
-            match node_extent.intersect(region_plane) {
+            match source_extent.intersect(region_plane) {
                 Some(r) => r,
                 None => return,
             }
         };
         let clip_window = clip.to_window(canvas_origin);
-        // `copy` and `cut` wait for the selection's CPU cache, so with a
+        // The selection's CPU cache is ready (checked above), so with a
         // selection active this is always `Some`.
         let selection = self.cropped_selection_pixels(
             (clip_window.x0(), clip_window.y0()),
             clip.width,
             clip.height,
         );
-        let erase_selection = is_cut && selection.is_some();
+        let cut = source.erases();
+        let erase_selection = cut.is_some() && selection.is_some();
 
         // Save the whole node for the selection cut's undo before any modification.
         let cut_snapshot = if erase_selection {
-            self.compositor
-                .node_texture(layer_id)
+            cut.and_then(|id| self.compositor.node_texture(id))
                 .map(|t| t.canvas_frame())
                 .and_then(|frame| {
                     self.gpu.encode_ret("cut-save", |encoder| {
@@ -134,11 +133,9 @@ impl DarklyEngine {
             None
         };
 
-        let target = self
-            .compositor
-            .node_texture(layer_id)
-            .map(|t| GpuPaintTarget::from_node(t, self.doc.canvas_rect()))
-            .expect("node texture checked above");
+        let target = source
+            .target(&self.compositor, self.doc.canvas_rect())
+            .expect("source target checked above");
         let mut encoder = crate::gpu::paint_target::PaintCommandEncoder::new(
             &self.gpu.device,
             &self.gpu.queue,
@@ -167,48 +164,50 @@ impl DarklyEngine {
                     region: clip,
                     extent,
                     selection,
+                    rich,
                 },
             );
             encoder.submit();
         } else {
             // The texture does not reach the clip: it is all uncovered value.
             encoder.submit();
-            self.complete_copy(clip, extent, selection, Vec::new());
+            self.complete_copy(clip, extent, selection, rich, Vec::new());
         }
 
-        if let Some(snap) = cut_snapshot {
-            let entry = commit_undo_region(
-                &self.gpu,
-                &self.region_scratch,
-                &mut self.readbacks,
-                "cut-commit",
-                layer_id,
-                &snap,
-            );
-            self.push_undo(Box::new(GpuRegionAction::new(entry)));
-            self.compositor.mark_node_pixels_dirty(layer_id);
-        } else if is_cut && !erase_selection {
+        match (cut, cut_snapshot) {
+            (Some(id), Some(snap)) => {
+                let entry = commit_undo_region(
+                    &self.gpu,
+                    &self.region_scratch,
+                    &mut self.readbacks,
+                    "cut-commit",
+                    id,
+                    &snap,
+                );
+                self.push_undo(Box::new(GpuRegionAction::new(entry)));
+                self.compositor.mark_node_pixels_dirty(id);
+            }
             // gpu_clear_layer handles its own undo save/commit.
-            self.gpu_clear_layer(layer_id);
+            (Some(id), None) if !erase_selection => self.gpu_clear_layer(id),
+            _ => {}
         }
     }
 
-    /// Determine the copy region from the selection (or full canvas).
-    /// Returns `None` if the selection is active but bounds are unknown
-    /// (cache not yet populated from async readback).
-    fn copy_region_from_selection(&mut self, canvas_w: u32, canvas_h: u32) -> Option<[u32; 4]> {
+    /// Determine the copy region from the selection (or full canvas). The
+    /// caller has waited for the selection's CPU cache, which backs bounds
+    /// that are not known yet.
+    fn copy_region_from_selection(&mut self, canvas_w: u32, canvas_h: u32) -> [u32; 4] {
         if !self.has_selection() {
-            return Some([0, 0, canvas_w, canvas_h]);
+            return [0, 0, canvas_w, canvas_h];
         }
         if self.selection_pixel_bounds().is_none() {
             // Recompute bounds from the CPU cache (populated by the async
             // SelectionReadback after every mutating op).
-            let bounds = {
-                let data = self.selection_cpu_cache()?;
+            let bounds = self.selection_cpu_cache().and_then(|data| {
                 crate::mask::pixel_bounds_r8(data, self.doc.width, self.doc.height).map(
                     |[x, y, w, h]| crate::coord::WindowRect::from_xywh(x as i32, y as i32, w, h),
                 )
-            };
+            });
             self.set_selection_pixel_bounds(bounds);
         }
         if let Some(bounds) = self.selection_pixel_bounds() {
@@ -216,20 +215,23 @@ impl DarklyEngine {
             let y = bounds.y0().max(0) as u32;
             let w = bounds.width.min(canvas_w.saturating_sub(x));
             let h = bounds.height.min(canvas_h.saturating_sub(y));
-            Some([x, y, w, h])
+            [x, y, w, h]
         } else {
-            Some([0, 0, canvas_w, canvas_h])
+            [0, 0, canvas_w, canvas_h]
         }
     }
 
     /// Complete a pending copy once its readback is available: project the
-    /// node's texels into the clip over the plane rect `region`, which is also
-    /// the clip's plane position (paste in place lands it there).
+    /// source's texels into the clip over the plane rect `region`, which is
+    /// also the clip's plane position (paste in place lands it there). With
+    /// `rich` the clip is promoted to a `LayerClipboard`; without, it is an
+    /// image and no layer payload is left for the frontend to drain.
     pub(crate) fn complete_copy(
         &mut self,
         region: crate::coord::CanvasRect,
         extent: LayerReadbackExtent,
         selection: Option<Vec<u8>>,
+        rich: Option<RichCopyMetadata>,
         pixels: Vec<u8>,
     ) {
         let rgba = extent.clip_rgba(&pixels, region, selection.as_deref());
@@ -248,7 +250,8 @@ impl DarklyEngine {
         // source layer's metadata. The pixels we just received become the
         // base64 payload; everything else (blend mode, opacity, …) was
         // snapshotted at copy time.
-        if let Some(meta) = self.pending_rich_metadata.take() {
+        self.pending_layer_clip = None;
+        if let Some(meta) = rich {
             use base64::{engine::general_purpose::STANDARD, Engine as _};
             let layer_clip = LayerClipboard {
                 schema_version: LAYER_CLIPBOARD_SCHEMA_VERSION,
@@ -295,16 +298,10 @@ impl DarklyEngine {
         if !self.doc.is_node_editable(id) {
             return None;
         }
-
-        if self.has_selection() && self.selection_cpu_cache().is_none() {
-            self.pending_copy = Some(PendingCopy {
-                layer_id: id,
-                is_cut: true,
-            });
-            return None;
-        }
-
-        self.start_copy_readback(id, true);
+        self.start_copy_readback(CopyRequest {
+            source: CopySource::Node { id, cut: true },
+            rich: None,
+        });
         None
     }
 
@@ -393,10 +390,9 @@ impl DarklyEngine {
         // Rich metadata (blend mode, opacity, …) only exists for raster
         // layers. The active paint target when editing a mask is the mask
         // *filter* id, which has no layer metadata, so fall through to a plain
-        // pixel copy (`pending_rich_metadata` left `None` → `complete_copy`
-        // builds an image clip). Voids regenerate from params, so there's
-        // nothing to read back; cross-tab clipboard for voids would need its
-        // own JSON path (out of scope for this change).
+        // pixel copy (no metadata → `complete_copy` builds an image clip).
+        // Voids regenerate from params, so there's nothing to read back;
+        // cross-tab clipboard for voids would need its own JSON path.
         //
         // A region copy (selection active) captures flat composited pixels and
         // must NOT carry the mask: a mask belongs only to a whole-layer copy
@@ -435,20 +431,14 @@ impl DarklyEngine {
             // Groups / voids / unknown ids have no pixel-readback path here.
             _ => return None,
         };
-        self.pending_rich_metadata = meta;
-
-        // Reuse the standard copy path for the pixel readback. When
-        // `complete_copy` runs and finds `pending_rich_metadata` populated,
-        // it builds the `LayerClipboard` JSON and stashes it on
+        // Reuse the standard copy path for the pixel readback. The metadata
+        // travels with the request; `complete_copy` builds the
+        // `LayerClipboard` JSON from it and stashes it on
         // `pending_layer_clip`.
-        if self.has_selection() && self.selection_cpu_cache().is_none() {
-            self.pending_copy = Some(PendingCopy {
-                layer_id: id,
-                is_cut: false,
-            });
-            return None;
-        }
-        self.start_copy_readback(id, false);
+        self.start_copy_readback(CopyRequest {
+            source: CopySource::Node { id, cut: false },
+            rich: meta,
+        });
         None
     }
 
@@ -510,5 +500,64 @@ impl DarklyEngine {
         }
 
         Some(id)
+    }
+}
+
+/// What a copy reads. Everything else about a copy (region, selection, clip,
+/// clipboard) is the same for every source.
+#[derive(Clone, Copy)]
+pub(crate) enum CopySource {
+    /// One pixel-bearing node (raster or void layer, or a mask filter).
+    /// `cut` erases what was read, through the selection.
+    Node { id: LayerId, cut: bool },
+    /// The root composite: the canvas as every visible layer renders it.
+    Merged,
+}
+
+impl CopySource {
+    /// Make the source current before it is read.
+    fn prepare(self, engine: &mut DarklyEngine) {
+        match self {
+            Self::Node { .. } => {}
+            Self::Merged => {
+                engine.refresh_composite();
+            }
+        }
+    }
+
+    /// The texture the copy reads, or `None` when the node has none.
+    fn target(
+        self,
+        compositor: &Compositor,
+        canvas: crate::coord::CanvasRect,
+    ) -> Option<GpuPaintTarget<'_>> {
+        match self {
+            Self::Node { id, .. } => compositor
+                .node_texture(id)
+                .map(|t| GpuPaintTarget::from_node(t, canvas)),
+            Self::Merged => Some(compositor.composite_target(canvas)),
+        }
+    }
+
+    /// Whether the clip spans the whole copied region rather than only what
+    /// the texture holds. A node whose transform extraction spans its whole
+    /// document extent (a mask, whose white past its texture is content)
+    /// carries the region. The composite covers the whole window, so the clip
+    /// is the region either way.
+    fn carries_uncovered(self, doc: &Document) -> bool {
+        match self {
+            Self::Node { id, .. } => doc
+                .pixel_transform_semantics(id)
+                .is_some_and(|s| s.bounds_policy == PixelTransformBoundsPolicy::DocumentExtent),
+            Self::Merged => false,
+        }
+    }
+
+    /// The node a cut erases after reading it.
+    fn erases(self) -> Option<LayerId> {
+        match self {
+            Self::Node { id, cut: true } => Some(id),
+            _ => None,
+        }
     }
 }
