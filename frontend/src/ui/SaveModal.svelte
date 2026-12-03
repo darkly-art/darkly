@@ -2,6 +2,7 @@
     import Modal from './Modal.svelte';
     import { saveModal } from '../state/saveModal.svelte';
     import { getActiveInstance } from '../state/app.svelte';
+    import { toast } from '../state/toast.svelte';
     import {
         saveViaDownload,
         SAVE_FORMATS,
@@ -45,8 +46,7 @@
             await saveViaDownload(instance, format, baseName);
             saveModal.finish();
         } catch (e) {
-            console.error('[save] download failed', e);
-            alert('Save failed: see console for details.');
+            toast.error('Save failed', e);
         } finally {
             saving = false;
         }

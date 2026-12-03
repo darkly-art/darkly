@@ -8,16 +8,15 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::engine::protocol::{bad_payload, ProtocolError, RequestRegistration, Response};
-use crate::engine::SavePurpose;
 use crate::layer::LayerId;
 
-/// `{ snapshot? }`: a `snapshot` save (autosave to OPFS) leaves the dirty flag
-/// set; a file save (the default) clears it.
+/// `{ revision }`: the `poll_save_result` bundle's revision, sent once its
+/// bytes reached the artist's file.
 #[derive(Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
-pub struct StartSaveDocumentReq {
-    #[serde(default)]
-    pub snapshot: bool,
+pub struct MarkSavedReq {
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+    pub revision: u64,
 }
 
 /// `{ width, height, active_layer_id }`: place decoded image bytes (carried in
@@ -35,8 +34,8 @@ pub fn registrations() -> Vec<RequestRegistration> {
     vec![
         RequestRegistration::new("place_smart_object", |engine, payload, bytes| {
             let r: PlaceSmartObjectReq = serde_json::from_value(payload).map_err(bad_payload)?;
-            let anchor = (r.active_layer_id >= 0)
-                .then(|| LayerId::from_ffi(r.active_layer_id as u64));
+            let anchor =
+                (r.active_layer_id >= 0).then(|| LayerId::from_ffi(r.active_layer_id as u64));
             let id = engine
                 .place_smart_object(r.width, r.height, bytes.to_vec(), anchor)
                 .ok_or_else(|| {
@@ -59,21 +58,22 @@ pub fn registrations() -> Vec<RequestRegistration> {
         })
         .send()
         .resp_literal("{ width: number, height: number, bytes: Uint8Array } | null"),
-        RequestRegistration::new("start_save_document", |engine, payload, _b| {
-            let r: StartSaveDocumentReq = serde_json::from_value(payload).map_err(bad_payload)?;
-            let purpose = if r.snapshot {
-                SavePurpose::Snapshot
-            } else {
-                SavePurpose::File
-            };
-            match engine.start_save_document(purpose) {
+        RequestRegistration::new("start_save_document", |engine, _payload, _b| {
+            match engine.start_save_document() {
                 Ok(()) => Ok(Response::empty()),
                 Err(e) => Err(ProtocolError::engine(e.to_string())),
             }
         })
         // Empty success value, but the caller awaits the *rejection*, so `Send`.
+        .send(),
+        RequestRegistration::new("mark_saved", |engine, payload, _b| {
+            let r: MarkSavedReq = serde_json::from_value(payload).map_err(bad_payload)?;
+            engine.mark_saved(r.revision);
+            Ok(Response::empty())
+        })
+        // Awaited so the save that sent it orders its bookkeeping after it.
         .send()
-        .req::<StartSaveDocumentReq>(),
+        .req::<MarkSavedReq>(),
         RequestRegistration::new("poll_save_result", |engine, _payload, _b| {
             let Some(bundle) = engine.poll_save_result() else {
                 return Ok(Response::json(serde_json::Value::Null));
@@ -96,13 +96,15 @@ pub fn registrations() -> Vec<RequestRegistration> {
                 "compositeHeight": bundle.composite_height,
                 "compositeLen": bundle.composite_rgba.len(),
                 "blobs": blobs,
+                "revision": bundle.revision,
             });
             Ok(Response::binary(value, bytes))
         })
         .send()
         .resp_literal(
             "{ manifestLen: number, compositeWidth: number, compositeHeight: number, \
-             compositeLen: number, blobs: { path: string, len: number }[], bytes: Uint8Array } | null",
+             compositeLen: number, blobs: { path: string, len: number }[], revision: number, \
+             bytes: Uint8Array } | null",
         ),
         RequestRegistration::new("open_document", |engine, _payload, bytes| {
             match engine.open_document(bytes) {
