@@ -700,7 +700,7 @@ fn floating_preview_does_not_leave_ghost_pixels_when_dragged() {
 
 /// Lasso-select a 200-vertex polygon through the engine and verify it completes
 /// in bounded time. The old SDF path was O(pixels × edges): 489ms for 182 verts
-/// on WASM. The scanline path is O(pixels + edges × height).
+/// on WASM. The scan converter is O(pixels + edge rows + edge columns).
 ///
 /// Also verifies correctness: painting inside the lasso works, painting outside
 /// is masked.
