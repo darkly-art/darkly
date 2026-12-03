@@ -234,6 +234,7 @@ describe('paste is not intercepted by an invisible brush builder', () => {
         expect(fakeToast.show).toHaveBeenCalledWith(
             'error',
             'image-stamp brushes are unsupported; stamp accepts AlphaMask only',
+            { cause: expect.objectContaining({ kind: 'engine_error' }) },
         );
     });
 });

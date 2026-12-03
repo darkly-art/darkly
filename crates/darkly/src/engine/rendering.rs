@@ -1024,9 +1024,9 @@ impl DarklyEngine {
             UndoDirection::Redo => self.undo_stack.complete_redo(action),
         }
         // Undo/redo mutate the document without passing through the
-        // `UndoStack::push` chokepoint, so the revision counter is bumped
-        // here: the single point covering both directions.
-        self.doc.revision += 1;
+        // `UndoStack::push` chokepoint, so the change is recorded here: the
+        // single point covering both directions.
+        self.doc.mark_changed();
         self.compositor.mark_dirty();
     }
 

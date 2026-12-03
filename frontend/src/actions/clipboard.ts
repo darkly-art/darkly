@@ -115,8 +115,7 @@ export function registerClipboardActions(): void {
                 app.requestToolReactivation();
                 app.requestFrame();
             } catch (e) {
-                toast.show('error', 'Nothing to convert');
-                console.error('[convert] floating → smart object failed', e);
+                toast.show('error', 'Nothing to convert', { cause: e });
             }
         },
     });
@@ -192,8 +191,7 @@ export function registerClipboardActions(): void {
                             e && typeof e === 'object' && 'message' in e
                                 ? String((e as { message: unknown }).message)
                                 : 'Could not paste into the brush builder';
-                        toast.show('error', msg);
-                        console.error('[paste] brush builder image upload failed', e);
+                        toast.show('error', msg, { cause: e });
                     }
                     return;
                 }

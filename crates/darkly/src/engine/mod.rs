@@ -39,7 +39,7 @@ pub use load::LoadDocument;
 pub use pending_edit::EditSessionKind;
 pub use process_recording::{ProcessRecorder, RecordedFrame};
 pub use rendering::{PickSource, DEFAULT_THUMB_SIZE};
-pub use save::{SaveError, SaveJob, SavePurpose, SaveReadbackKind};
+pub use save::{SaveError, SaveJob, SaveReadbackKind};
 pub use types::{
     ClipboardExport, EngineState, LayerInfo, LayerTree, ModifierInfo, ParamInfo, StrokeOp,
 };
