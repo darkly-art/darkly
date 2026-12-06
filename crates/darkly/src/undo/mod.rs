@@ -157,11 +157,12 @@ impl UndoStack {
 
     /// Push a completed action. Clears redo history.
     ///
-    /// Takes `&mut Document` so the chokepoint can set the sticky
-    /// `Document::dirty` flag: every undoable mutation funnels through
-    /// here, which makes this the only place dirty-tracking has to live.
-    /// Undo/redo deliberately don't touch the flag (an undo back to the
-    /// original state still leaves the doc "dirty" from the artist's POV).
+    /// Takes `&mut Document` so the chokepoint can run
+    /// [`Document::mark_changed`]: every undoable mutation funnels through
+    /// here, which makes this the only place change-tracking has to live.
+    /// The engine's undo/redo application records a change too, so the
+    /// document reads dirty after either; dirtiness is sticky because the
+    /// revision only grows (see [`Document::is_dirty`]).
     ///
     /// Returns every action that leaves the stack as a result of this push:
     /// the entire previous redo history (cleared because a fresh action
@@ -484,12 +485,12 @@ mod tests {
         // construction.
         let mut doc = Document::new(64, 64);
         let mut undo = UndoStack::new(50);
-        assert!(!doc.dirty, "fresh doc starts clean");
+        assert!(!doc.is_dirty(), "fresh doc starts clean");
 
         let id = doc.add_raster_layer(None);
         let slot = doc.slot_of(id).unwrap();
         let _ = undo.push(&mut doc, Box::new(EntityAddAction::new(id, slot)));
-        assert!(doc.dirty, "push must flip dirty");
+        assert!(doc.is_dirty(), "push must flip dirty");
     }
 
     #[test]
@@ -502,21 +503,21 @@ mod tests {
         let mut doc = Document::new(64, 64);
         let mut undo = UndoStack::new(50);
         let id = doc.add_raster_layer(None);
-        doc.dirty = false; // reset after the add_raster_layer setup
+        doc.mark_saved(doc.revision); // reset after the add_raster_layer setup
 
         let _ = undo.coalesce_property(
             &mut doc,
             PropertyAction::new(id, Property::Opacity(1.0), Property::Opacity(0.5)),
         );
-        assert!(doc.dirty, "first coalesce push flips dirty");
+        assert!(doc.is_dirty(), "first coalesce push flips dirty");
 
-        doc.dirty = false;
+        doc.mark_saved(doc.revision);
         let _ = undo.coalesce_property(
             &mut doc,
             PropertyAction::new(id, Property::Opacity(0.5), Property::Opacity(0.3)),
         );
         assert!(
-            doc.dirty,
+            doc.is_dirty(),
             "subsequent coalesce (merging into existing step) still flips dirty"
         );
     }
@@ -533,16 +534,42 @@ mod tests {
         let id = doc.add_raster_layer(None);
         let slot = doc.slot_of(id).unwrap();
         let _ = undo.push(&mut doc, Box::new(EntityAddAction::new(id, slot)));
-        assert!(doc.dirty);
+        assert!(doc.is_dirty());
 
         undo.undo(&mut doc);
         assert!(
-            doc.dirty,
+            doc.is_dirty(),
             "undo back to original state must NOT clear dirty"
         );
 
         undo.redo(&mut doc);
-        assert!(doc.dirty, "redo also leaves dirty set");
+        assert!(doc.is_dirty(), "redo also leaves dirty set");
+    }
+
+    #[test]
+    fn last_confirmed_save_decides_dirty() {
+        // Two saves whose writes land out of order: whichever confirmation
+        // lands last is what is on disk, so a stale one leaves the document
+        // dirty and a current one leaves it clean.
+        let mut doc = Document::new(64, 64);
+        let mut undo = UndoStack::new(50);
+        let id = doc.add_raster_layer(None);
+        let slot = doc.slot_of(id).unwrap();
+        let _ = undo.push(&mut doc, Box::new(EntityAddAction::new(id, slot)));
+        let stale = doc.revision;
+        doc.mark_changed();
+        let current = doc.revision;
+
+        doc.mark_saved(current);
+        doc.mark_saved(stale);
+        assert!(doc.is_dirty(), "the older save's bytes are what is on disk");
+
+        doc.mark_saved(stale);
+        doc.mark_saved(current);
+        assert!(
+            !doc.is_dirty(),
+            "the current save's bytes are what is on disk"
+        );
     }
 
     #[test]

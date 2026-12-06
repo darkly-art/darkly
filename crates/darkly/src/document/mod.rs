@@ -211,25 +211,19 @@ pub struct Document {
     /// [`CanvasGeometryAction`]: crate::undo::CanvasGeometryAction
     pub dpi: f32,
 
-    /// Sticky "has unsaved changes" bit. Set by [`Self::mark_changed`], which
-    /// the [`UndoStack::push`] chokepoint runs: any new undoable mutation
-    /// flips it true. Cleared
-    /// only by a successful save (`poll_save_result`) or a load
-    /// (`open_document` installs a fresh staging doc with `dirty = false`).
-    /// Not undoable on purpose: an undo back to the original state
-    /// shouldn't pretend the work was never done. Not serialized: the
-    /// flag describes editor session state, not file content.
-    pub dirty: bool,
-
-    /// Monotonic mutation counter, bumped with [`Self::dirty`] by
-    /// [`Self::mark_changed`] plus by undo/redo application (which
-    /// deliberately leaves `dirty` alone).
-    /// Observers that need "did the document change since I last looked?"
-    /// (e.g. the process recorder) sample and compare it. Not serialized,
-    /// not undoable: it describes session history, not file content.
-    ///
-    /// [`UndoStack::push`]: crate::undo::UndoStack::push
+    /// Monotonic mutation counter, bumped only by [`Self::mark_changed`],
+    /// which the undo stack runs for every push and the engine for every
+    /// undo/redo application. Observers that need "did the document change
+    /// since I last looked?" (the process recorder, [`Self::is_dirty`])
+    /// sample and compare it. Not serialized, not undoable: it describes
+    /// session history, not file content.
     pub revision: u64,
+
+    /// The [`Self::revision`] whose contents last reached the artist's file
+    /// ([`Self::mark_saved`]). Starts equal to `revision`, so a fresh or
+    /// freshly loaded document is clean. Not serialized: it describes this
+    /// session's relationship to the file, not file content.
+    saved_revision: u64,
 
     /// Single shared slot store for every layer, group, and filter in this
     /// document. Lookups are O(1); generational keys mean stale ids return
@@ -278,8 +272,25 @@ impl Document {
     /// later (a brush stroke, which settles after pen-up) runs it when its
     /// pixels change.
     pub fn mark_changed(&mut self) {
-        self.dirty = true;
         self.revision += 1;
+    }
+
+    /// Whether the document differs from what last reached the artist's
+    /// file. Sticky: `revision` only grows, so undoing back to the saved
+    /// state still reads dirty (the artist did work, then undid it), while
+    /// undoing or redoing after a save reads dirty because it moved the
+    /// document away from the file.
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    /// Record that the document's contents as of `revision` reached the
+    /// artist's file. Unconditional: the last confirmation to land is what
+    /// is on disk, so a stale one (an older save whose write finished last)
+    /// leaves the document dirty, as does any edit, undo or redo made after
+    /// the save captured `revision`.
+    pub fn mark_saved(&mut self, revision: u64) {
+        self.saved_revision = revision;
     }
 
     /// A bare document at the reference DPI, so its reference-to-canvas
@@ -300,8 +311,8 @@ impl Document {
             height,
             canvas_origin: CanvasPoint::new(0, 0),
             dpi: REFERENCE_DPI,
-            dirty: false,
             revision: 0,
+            saved_revision: 0,
             entities,
             parent: SecondaryMap::new(),
             root,

@@ -12,7 +12,7 @@ mod common;
 use common::{event, headless, new_engine, readback};
 use darkly::brush::input_value::InputValue;
 use darkly::coord::CanvasRect;
-use darkly::engine::{DarklyEngine, SavePurpose};
+use darkly::engine::DarklyEngine;
 
 /// An edit that runs right after pen-up, before any frame, must not leak
 /// into the stroke's undo entry: undoing both returns the layer to its
@@ -164,17 +164,8 @@ fn undo_covers_dabs_placed_away_from_the_pen() {
 #[test]
 fn a_stroke_is_unsaved_from_pen_up_until_saved() {
     let save = |engine: &mut DarklyEngine| {
-        engine
-            .start_save_document(SavePurpose::File)
-            .expect("save kicks off");
-        for _ in 0..16 {
-            engine.test_flush_readbacks();
-            engine.render(0.0);
-            if engine.poll_save_result().is_some() {
-                return;
-            }
-        }
-        panic!("save should complete within 16 frames");
+        let bundle = engine.test_save();
+        engine.mark_saved(bundle.revision);
     };
     let mut engine = new_engine((64, 64), "Ink Pen", 0.0);
     let layer = engine.add_raster_layer(None);
