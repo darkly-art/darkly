@@ -553,6 +553,39 @@ fn marching_ants_track_selection_plane_bounds_after_crop() {
     );
 }
 
+/// LASSO-AA regression: a lasso with fractional edges must come out with
+/// partial coverage on every side, including the vertical ones, and land in
+/// the window-local mask at its plane position minus `canvas_origin`.
+#[test]
+fn lasso_selection_is_antialiased_after_crop() {
+    let mut engine = test_engine(64, 64);
+    let _layer = engine.add_raster_layer(None);
+    engine.resize_canvas(CanvasRect::from_xywh(8, 4, 40, 40));
+
+    // Plane square [16.25, 25.75] x [12.25, 19.75]: window-local x 8.25..17.75,
+    // y 8.25..15.75, so each edge pixel is 0.75 covered.
+    let verts = [
+        [16.25, 12.25],
+        [25.75, 12.25],
+        [25.75, 19.75],
+        [16.25, 19.75],
+    ];
+    engine.select_lasso(&verts, SelectionMode::Replace, true, 0.0);
+
+    let mask = engine.test_readback_selection().expect("selection");
+    let at = |x: u32, y: u32| mask[(y * 40 + x) as usize];
+    for (x, y) in [(8, 12), (17, 12), (12, 8)] {
+        assert!(
+            at(x, y).abs_diff(191) <= 1,
+            "edge pixel ({x}, {y}) = {}, expected 191 ±1",
+            at(x, y)
+        );
+    }
+    assert_eq!(at(12, 12), 255, "interior");
+    assert_eq!(at(7, 12), 0, "left of the selection");
+    assert_eq!(at(18, 12), 0, "right of the selection");
+}
+
 /// TRANSFORM-SOURCE regression: `begin_transform` from a selection must hand
 /// `setup_transform` a **plane-space** source origin (matching the no-selection
 /// branch's `layer_to_canvas`). Selection bounds are window-local; feeding them
