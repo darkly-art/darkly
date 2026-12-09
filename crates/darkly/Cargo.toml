@@ -59,7 +59,7 @@ syn = { workspace = true }
 
 [dev-dependencies]
 pollster = "1.0"
-naga = { version = "29.0", features = ["wgsl-in"] }
+naga = { version = "30.0", features = ["wgsl-in"] }
 syn = { version = "3", features = ["visit", "full"] }
 
 # The hyphenated names do not match the file stems, so cargo cannot infer the
