@@ -67,19 +67,13 @@ impl Clipboard {
     pub fn paste_pixels(&self) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
         let (rgba, width, height, x, y) = match self {
             Clipboard::ImageData(c) => (c.data.clone(), c.width, c.height, c.offset_x, c.offset_y),
-            Clipboard::Layer(l) => {
-                let pixels = l.decode_pixels().ok()?;
-                if pixels.len() != (l.bounds.width * l.bounds.height * 4) as usize {
-                    return None;
-                }
-                (
-                    pixels,
-                    l.bounds.width,
-                    l.bounds.height,
-                    l.bounds.x,
-                    l.bounds.y,
-                )
-            }
+            Clipboard::Layer(l) => (
+                l.decode_rgba()?,
+                l.bounds.width,
+                l.bounds.height,
+                l.bounds.x,
+                l.bounds.y,
+            ),
         };
         trim_to_content(&rgba, width, height, x, y)
     }
@@ -237,10 +231,19 @@ pub struct ClipboardRect {
 }
 
 impl LayerClipboard {
-    /// Decode the base64 pixel payload back to raw RGBA bytes.
-    pub fn decode_pixels(&self) -> Result<Vec<u8>, base64::DecodeError> {
+    /// Decode the base64 pixel payload back to raw RGBA bytes, `None` when
+    /// it is malformed: not base64, or not exactly `width * height * 4`
+    /// bytes for the envelope's bounds. The envelope comes off the system
+    /// clipboard, so bounds whose byte count overflows are malformed too.
+    pub fn decode_rgba(&self) -> Option<Vec<u8>> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        STANDARD.decode(&self.pixels_b64)
+        let expected = self
+            .bounds
+            .width
+            .checked_mul(self.bounds.height)?
+            .checked_mul(4)?;
+        let pixels = STANDARD.decode(&self.pixels_b64).ok()?;
+        (u32::try_from(pixels.len()) == Ok(expected)).then_some(pixels)
     }
 
     /// Serialize to JSON for transport over the system clipboard.
@@ -375,7 +378,7 @@ mod tests {
         assert_eq!(back.blend_mode, "multiply");
         assert_eq!(back.bounds.width, 8);
         assert_eq!(back.bounds.x, 12);
-        assert_eq!(back.decode_pixels().unwrap().len(), 8 * 4 * 4);
+        assert_eq!(back.decode_rgba().unwrap().len(), 8 * 4 * 4);
         assert!(back.mask.is_some());
         assert_eq!(back.mask.unwrap().name, "Mask");
     }

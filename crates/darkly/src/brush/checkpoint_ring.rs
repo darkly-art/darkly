@@ -10,42 +10,64 @@
 //! the divergence index is restored and only dabs after it are
 //! re-rendered.
 //!
+//! Below every slot sits the stroke's baseline, the scratch as the
+//! terminal's prologue leaves it before the first dab. It needs no slot and
+//! is always there, so a divergence always has a checkpoint before it: when
+//! no slot precedes the divergence the rewind is to the baseline, and the
+//! whole stroke re-renders. Slots exist to make that rare.
+//!
 //! The ring capacity is fixed (8 slots). Spacing between checkpoints
 //! autoscales based on the stabilizer's max divergence window, so the
 //! oldest checkpoint is typically just past the divergence boundary and
 //! the remaining slots are densely packed in the volatile zone.
 
 use super::save_points::SavePointStore;
-use super::stroke_engine::RenderCheckpoint;
+use super::stroke_engine::{BaselineReset, RenderCheckpoint};
 use crate::coord::CanvasRect;
 use crate::gpu::atlas::CanvasFrame;
 
 const RING_CAPACITY: usize = 8;
 
-/// What a rewind undoes: the restore point's save-point index and the
+/// What a rewind undoes: the restore point's save-point index (`None` for
+/// the stroke's baseline, which orders below every save point) and the
 /// canvas-space footprint of every dab after it, under the history being
 /// discarded.
 #[derive(Clone, Copy, Debug)]
 pub struct Rewind {
-    pub save_point_index: usize,
+    pub save_point_index: Option<usize>,
     pub region: CanvasRect,
 }
 
-/// The checkpoint [`CheckpointRing::find_before`] chose, and what restoring
-/// it takes.
+/// The checkpoint [`CheckpointRing::find_before`] chose, a slot or the
+/// stroke's baseline, and what restoring it takes.
 pub struct CheckpointRestore {
-    /// The polyline vector index at the checkpoint; re-rendering resumes
-    /// from the next one.
-    pub vector_index: usize,
-    /// Engine render state at the checkpoint.
-    pub render_state: RenderCheckpoint,
+    /// The first polyline vector index re-rendering resumes from: the one
+    /// after the slot's, or 0 for the baseline.
+    pub resume_vi: usize,
+    /// Engine render state at the checkpoint; `None` for the baseline,
+    /// where the engine starts the stroke afresh.
+    pub render_state: Option<RenderCheckpoint>,
     pub rewind: Rewind,
-    /// The rewound region when the slot's frame does not cover all of it:
-    /// the caller resets it to the terminal's baseline before
-    /// [`CheckpointRing::restore`] copies the covered part back. `None`
-    /// when the frame covers the region and no reset is needed.
-    pub reset: Option<CanvasRect>,
-    slot: usize,
+    /// What the caller returns to the terminal's baseline before
+    /// [`CheckpointRing::restore`] copies the slot back: the rewound region
+    /// where the slot's frame does not cover all of it, the whole scratch
+    /// for the baseline. `None` when the slot's frame covers the region.
+    pub reset: Option<BaselineReset>,
+    /// The slot to copy back from; `None` for the baseline.
+    slot: Option<usize>,
+}
+
+impl CheckpointRestore {
+    /// Whether this rewind re-renders the whole stroke although the window
+    /// the divergence was found under, `reach` vector indices behind
+    /// `rendered_tip` (the tip as last rendered, which the diff measures
+    /// from), ends more than one checkpoint spacing past the stroke's
+    /// start: a slot could have served it, so the ring's density policy
+    /// missed. A rewind whose window reaches the start replays from the
+    /// baseline by necessity and does not count.
+    pub fn replays_needlessly(&self, rendered_tip: usize, reach: usize) -> bool {
+        self.slot.is_none() && rendered_tip.saturating_sub(reach) > CheckpointRing::spacing(reach)
+    }
 }
 
 /// What a slot's textures are known to hold.
@@ -208,13 +230,7 @@ impl CheckpointSlot {
                 })
                 .intersect(self.frame)
                 .unwrap_or(CanvasRect::empty()),
-            _ => {
-                debug_assert!(
-                    self.content.is_none(),
-                    "checkpoint slot content is ahead of the save point being written"
-                );
-                self.frame
-            }
+            _ => self.frame,
         }
     }
 
@@ -228,18 +244,19 @@ impl CheckpointSlot {
 
 /// Ring buffer of checkpoint textures for O(divergence_window / N) re-render.
 ///
-/// Two invariants (one for correctness, one for performance) together
-/// make full-stroke re-render fallback impossible by construction whenever
-/// the stabilizer's `max_divergence_window` bound holds.
+/// 1. **Coverage (by construction).** Every divergence has a checkpoint
+///    before it: the newest valid slot below it, or else the stroke's
+///    baseline, which needs no slot ([`CheckpointRing::find_before`]).
+///    Correctness never depends on which slots survive.
 ///
-/// 1. **Coverage (correctness).** After every save, there exists a valid
-///    slot with `vi ≤ tip_vi − max_divergence_window`. That single slot
-///    guarantees `find_before(div_idx)` finds something for every
-///    reachable `div_idx ∈ [tip_vi − max_div, tip_vi]`.
-///
-/// 2. **Density (performance).** Consecutive valid slot gaps (sorted by
-///    `vi`) are `≤ spacing = max_div / 7`. This bounds per-event re-render
-///    cost at ~`spacing` dabs.
+/// 2. **Density (performance policy).** What the slots buy is a short
+///    replay: a valid slot just below `tip_vi - max_divergence_window`, the
+///    deepest index the window lets a divergence reach, and consecutive
+///    slot gaps near `spacing = max_div / 7`, which bound per-event
+///    re-render cost at about `spacing` dabs. [`pick_slot`] keeps that
+///    layout as far as capacity allows. When it cannot, a rewind replays
+///    from the baseline, and [`CheckpointRestore::replays_needlessly`]
+///    reports it so tests can assert it never happens.
 ///
 /// 3. **Scoped invalidation.** `invalidate_from(div_idx)`, not
 ///    `invalidate_from(restore_point + 1)`. Checkpoints between the restore
@@ -257,13 +274,7 @@ impl CheckpointSlot {
 ///    that discards dabs after a slot's index rewrites `c` to the restore
 ///    point and adds the discarded footprint to `c.stale`; a reallocation
 ///    or `clear()` sets `content = None`. A rewind to the stroke's
-///    baseline ([`CheckpointRing::rewind_to_baseline`]) is a rewind to a
-///    point before every save point.
-///
-/// The eviction policy in [`pick_slot`] protects the sole anchor while it
-/// is the only slot satisfying the coverage invariant, then picks the
-/// non-anchor slot whose removal leaves the smallest worst-case gap.
-/// `save()` ends with a `debug_assert!` that the coverage invariant holds.
+///    baseline is a rewind to a point before every save point.
 pub struct CheckpointRing {
     slots: Vec<CheckpointSlot>,
 }
@@ -302,14 +313,14 @@ impl CheckpointRing {
     ///    consecutive gap if it were evicted; pick the slot that minimizes
     ///    that max gap. The slot with the lowest `vi` is *protected* while
     ///    it is the sole anchor, i.e., while no other slot satisfies
-    ///    `vi ≤ tip_vi − max_div_window`.
+    ///    `vi < tip_vi - max_div_window`.
     ///
-    /// Naively evicting the lowest `vi` slot (the prior policy) destroys
-    /// the anchor as soon as the ring fills, leaving the bottom of the
-    /// divergence window uncovered and forcing a full re-render fallback.
+    /// Evicting the lowest `vi` slot outright would drop the only slot below
+    /// the deepest reachable divergence as soon as the ring fills, and the
+    /// next deep divergence would replay the stroke from the baseline.
     /// Protecting the sole anchor and otherwise compressing the densest
-    /// cluster keeps both invariants satisfiable for as long as the
-    /// spacing and ring capacity admit.
+    /// cluster keeps the density policy for as long as the spacing and ring
+    /// capacity admit.
     ///
     /// Cost is O(n²) on the ring size (n is 8), which is negligible
     /// compared with the GPU work each save triggers.
@@ -367,10 +378,9 @@ impl CheckpointRing {
             }
         }
 
-        // If anchor protection rejected every candidate (n=1 only), or some
-        // future state we haven't anticipated, fall back to evicting the
-        // anchor; the post-save assertion will surface any real coverage
-        // loss in debug builds.
+        // Anchor protection rejects every candidate only in a one-slot ring;
+        // evicting the anchor then costs a replay from the baseline, never
+        // correctness.
         best.map(|(i, _)| i).unwrap_or(anchor_slot)
     }
 
@@ -380,15 +390,13 @@ impl CheckpointRing {
     /// paired with the active layer's canvas extent (the stroke buffer is
     /// texture-aligned to the layer texture); `extra` are its channels.
     /// `tip_vi` and `max_div_window` are the stabilizer's current tip
-    /// index and bound (used by the eviction policy and the post-save
-    /// coverage assertion).
+    /// index and bound, for the eviction policy.
     ///
     /// A checkpoint at which nothing has been painted yet is a *valid*
     /// checkpoint: it records exactly that, and a rewind to it restores
-    /// the baseline. Claiming the slot keeps the `vi = 0` anchor present
-    /// when a stroke's first dab is an identity write (a stationary
-    /// smudge, say); without it every early divergence falls back to a
-    /// full re-render.
+    /// the baseline as of that index. Claiming the slot lets a later rewind
+    /// resume after it when a stroke's first dabs are identity writes (a
+    /// stationary smudge, say), rather than from the baseline.
     #[allow(clippy::too_many_arguments)]
     pub fn save(
         &mut self,
@@ -442,47 +450,7 @@ impl CheckpointRing {
         slot.render_state = render_state;
         slot.valid = true;
 
-        // Coverage invariant: after every save, at least one valid slot
-        // must sit at or below the divergence boundary. If this fires, the
-        // eviction policy lost the anchor or the stabilizer's bound was
-        // violated upstream.
-        debug_assert!(
-            self.has_anchor(tip_vi, max_div_window),
-            "checkpoint ring lost anchor coverage: tip={tip_vi}, max_div={max_div_window}, \
-             slots={:?}",
-            self.slots
-                .iter()
-                .filter(|s| s.valid)
-                .map(|s| s.vector_index)
-                .collect::<Vec<_>>()
-        );
         whole_frame
-    }
-
-    /// Whether the ring has at least one valid slot. Used by the engine to
-    /// distinguish "expected initialization fallback" (empty ring at stroke
-    /// start) from "coverage defect fallback" (populated ring failed to
-    /// cover a reachable divergence index).
-    pub fn has_any_valid(&self) -> bool {
-        self.slots.iter().any(|s| s.valid)
-    }
-
-    /// Whether the ring satisfies the coverage invariant for the given
-    /// stabilizer state: a valid slot exists with `vi < tip_vi − max_div`.
-    ///
-    /// Strict inequality because `find_before(div_idx)` returns the slot
-    /// with the largest `vi < div_idx`, and the worst-case `div_idx` is
-    /// `tip_vi − max_div`. At stroke start (when `tip_vi ≤ max_div`), the
-    /// reachable divergence window includes `vi = 0` and no anchor below it
-    /// can exist; full re-render from `vi = 0` is bounded and intended.
-    pub fn has_anchor(&self, tip_vi: usize, max_div_window: usize) -> bool {
-        if tip_vi <= max_div_window {
-            return true;
-        }
-        let boundary = tip_vi - max_div_window;
-        self.slots
-            .iter()
-            .any(|s| s.valid && s.vector_index < boundary)
     }
 
     /// Find the best checkpoint strictly before `div_vector_index`.
@@ -504,42 +472,50 @@ impl CheckpointRing {
         best.map(|(idx, _)| idx)
     }
 
-    /// Find the best checkpoint strictly before `div_vector_index` and
-    /// work out what restoring it takes: the region a rewind to it undoes
-    /// is the footprint of every dab after it, read from `save_points`
+    /// The best checkpoint strictly before `div_vector_index`, and what
+    /// restoring it takes: the newest valid slot below it, or the stroke's
+    /// baseline when no slot is. The region a rewind undoes is the
+    /// footprint of every dab after the checkpoint, read from `save_points`
     /// *before* the caller truncates them.
-    ///
-    /// Returns `None` when no valid slot precedes the index (the caller
-    /// then re-renders the whole stroke).
     pub fn find_before(
         &self,
         div_vector_index: usize,
         save_points: &SavePointStore,
-    ) -> Option<CheckpointRestore> {
-        let slot_idx = self.best_slot_before(div_vector_index)?;
+    ) -> CheckpointRestore {
+        let Some(slot_idx) = self.best_slot_before(div_vector_index) else {
+            return CheckpointRestore {
+                resume_vi: 0,
+                render_state: None,
+                rewind: Rewind {
+                    save_point_index: None,
+                    region: save_points.full_bbox().unwrap_or(CanvasRect::empty()),
+                },
+                reset: Some(BaselineReset::Whole),
+                slot: None,
+            };
+        };
         let slot = &self.slots[slot_idx];
         let region = save_points.dirty_after(slot.save_point_index);
-        Some(CheckpointRestore {
-            vector_index: slot.vector_index,
-            render_state: slot.render_state.clone(),
+        CheckpointRestore {
+            resume_vi: slot.vector_index + 1,
+            render_state: Some(slot.render_state.clone()),
             rewind: Rewind {
-                save_point_index: slot.save_point_index,
+                save_point_index: Some(slot.save_point_index),
                 region,
             },
-            reset: (!slot.frame.contains(region)).then_some(region),
-            slot: slot_idx,
-        })
+            reset: (!slot.frame.contains(region)).then_some(BaselineReset::Region(region)),
+            slot: Some(slot_idx),
+        }
     }
 
-    /// Copy the rewound region back from the checkpoint `find_before`
-    /// chose, for the stroke buffer and each channel. Outside the region
-    /// the scratch already equals the checkpoint; inside it, the part the
-    /// slot's frame covers is exact by the content invariant and the rest
-    /// (`CheckpointRestore::reset`) is the terminal's baseline, which the
-    /// caller must have established first (`StrokeEngine::begin_stroke`
-    /// over that rect: a transparent clear for paint, a copy of the
-    /// pre-stroke layer for a warp or smudge terminal; the ring does not
-    /// care which).
+    /// Copy the rewound region back from the slot `find_before` chose, for
+    /// the stroke buffer and each channel; nothing for the baseline. Outside
+    /// the region the scratch already equals the checkpoint; inside it, the
+    /// part the slot's frame covers is exact by the content invariant and
+    /// the rest (`CheckpointRestore::reset`) is the terminal's baseline,
+    /// which the caller must have established first
+    /// ([`StrokeEngine::reset_to_baseline`](super::stroke_engine::StrokeEngine::reset_to_baseline);
+    /// the ring does not care what the baseline is).
     ///
     /// `stroke` pairs the stroke buffer with the active layer's *current*
     /// canvas extent, which may be larger than at save time if the layer
@@ -555,9 +531,11 @@ impl CheckpointRing {
         extra: &[&wgpu::Texture],
         cp: &CheckpointRestore,
     ) {
-        let slot = &self.slots[cp.slot];
+        let Some(slot) = cp.slot.map(|i| &self.slots[i]) else {
+            return;
+        };
         debug_assert!(
-            slot.valid && slot.save_point_index == cp.rewind.save_point_index,
+            slot.valid && Some(slot.save_point_index) == cp.rewind.save_point_index,
             "checkpoint slot changed between find_before and restore"
         );
         let Some(texture) = slot.texture.as_ref() else {
@@ -584,7 +562,9 @@ impl CheckpointRing {
     /// record on every invalid slot written after the rewind's restore
     /// point that it now equals that point everywhere outside the rewound
     /// region (content invariant 4): its dabs after the restore point were
-    /// discarded, and all of them lie inside `rewind.region`.
+    /// discarded, and all of them lie inside `rewind.region`. A rewind to
+    /// the baseline invalidates every slot, since none lies below its
+    /// divergence.
     pub fn invalidate_from(&mut self, vector_index: usize, rewind: Rewind) {
         for slot in &mut self.slots {
             if slot.valid && slot.vector_index >= vector_index {
@@ -594,26 +574,10 @@ impl CheckpointRing {
                 continue;
             }
             if let Some(c) = slot.content.as_mut() {
-                if c.save_point_index > Some(rewind.save_point_index) {
-                    c.save_point_index = Some(rewind.save_point_index);
+                if c.save_point_index > rewind.save_point_index {
+                    c.save_point_index = rewind.save_point_index;
                     c.stale = c.stale.union(rewind.region);
                 }
-            }
-        }
-    }
-
-    /// Invalidate every checkpoint for a rewind to the stroke's baseline,
-    /// the scratch as the terminal's whole-scratch prologue leaves it, and
-    /// record on every slot that it now equals that baseline everywhere
-    /// outside `region`, the footprint of every dab discarded (content
-    /// invariant 4). The next save into a slot then copies what changed,
-    /// as after any other rewind, rather than its whole frame.
-    pub fn rewind_to_baseline(&mut self, region: CanvasRect) {
-        for slot in &mut self.slots {
-            slot.valid = false;
-            if let Some(c) = slot.content.as_mut() {
-                c.save_point_index = None;
-                c.stale = c.stale.union(region);
             }
         }
     }
@@ -636,53 +600,56 @@ impl CheckpointRing {
         (max_divergence_window / (RING_CAPACITY - 1)).max(1)
     }
 
-    /// Compute segment boundary vector indices for a re-render from
-    /// `start_vi` to `tip_vi`. Returns positions where checkpoints
-    /// should be saved; includes `start_vi` only when it equals `0`
-    /// (the coverage anchor described below), and always includes
-    /// `tip_vi`.
-    ///
-    /// **Coverage invariant.** The ring must hold at least one checkpoint
-    /// with `vi < div_idx` for every reachable divergence index; that's
-    /// what makes partial restore possible. The stabilizer's
-    /// `max_divergence_window()` bounds how far back divergence can reach
-    /// from the tip, so spacing-distance checkpoints near the tip cover
-    /// any `div_idx` further than `spacing` from `vi=0`. The remaining
-    /// range `[1..spacing]` is only covered if a checkpoint exists at
-    /// `vi=0` itself. We anchor by prepending `0` whenever `start_vi=0`,
-    /// so the first event of every stroke saves the empty-scratch state
-    /// at `vi=0` and all subsequent events can restore from it.
-    ///
-    /// Without this anchor, the first ~`spacing` events of every stroke
-    /// fall back to full re-render (`find_before` finds nothing for
-    /// `div_idx ∈ [1..spacing]`), the ring clears on fallback, and the
-    /// cycle repeats until `tip_vi` crosses `spacing`. Empirically, that
-    /// produced ~15 catastrophic full re-renders per stroke at high
-    /// stabilization.
+    /// Where a re-render from `start_vi` to `tip_vi` saves checkpoints: every
+    /// `spacing` vector indices past `start_vi`, and the tip. Empty when the
+    /// re-render covers the tip alone.
     pub fn compute_segment_boundaries(
         start_vi: usize,
         tip_vi: usize,
         max_divergence_window: usize,
     ) -> Vec<usize> {
-        let spacing = Self::spacing(max_divergence_window);
-        let mut boundaries = Vec::new();
-        // Coverage anchor: see invariant above. Pushed even when the range
-        // holds only `vi = 0`: a stroke's first flush can render a single
-        // vertex, and the anchor is what its later rewinds restore to.
-        if start_vi == 0 {
-            boundaries.push(0);
-        }
         if tip_vi <= start_vi {
-            return boundaries;
+            return Vec::new();
         }
-        let mut pos = start_vi + spacing;
-        while pos < tip_vi {
-            boundaries.push(pos);
-            pos += spacing;
-        }
-        // Always include the tip.
+        let spacing = Self::spacing(max_divergence_window);
+        let mut boundaries: Vec<usize> = (start_vi + spacing..tip_vi).step_by(spacing).collect();
         boundaries.push(tip_vi);
         boundaries
+    }
+
+    /// Where a render that only appends `first_new..=tip_vi` saves
+    /// checkpoints, measured from the newest checkpoint: the newest valid
+    /// slot, or the stroke's baseline before vertex 0 when the ring is
+    /// empty. From the baseline it lays them across the range as a
+    /// re-render from vertex 0 would, always including the tip, so the
+    /// first render of a stroke checkpoints even when it renders a single
+    /// vertex. From a slot it saves at the tip once the tip is `spacing`
+    /// past it.
+    pub fn boundaries_after_append(
+        &self,
+        first_new: usize,
+        tip_vi: usize,
+        max_divergence_window: usize,
+    ) -> Vec<usize> {
+        match self.newest_vector_index() {
+            None => {
+                let mut boundaries: Vec<usize> =
+                    Self::compute_segment_boundaries(0, tip_vi, max_divergence_window)
+                        .into_iter()
+                        .filter(|&vi| vi >= first_new)
+                        .collect();
+                if boundaries.last() != Some(&tip_vi) {
+                    boundaries.push(tip_vi);
+                }
+                boundaries
+            }
+            Some(newest)
+                if tip_vi.saturating_sub(newest) >= Self::spacing(max_divergence_window) =>
+            {
+                vec![tip_vi]
+            }
+            Some(_) => Vec::new(),
+        }
     }
 }
 
@@ -755,7 +722,7 @@ mod tests {
         ring.invalidate_from(
             3,
             Rewind {
-                save_point_index: 2,
+                save_point_index: Some(2),
                 region,
             },
         );
@@ -783,7 +750,7 @@ mod tests {
         ring.invalidate_from(
             1,
             Rewind {
-                save_point_index: 0,
+                save_point_index: Some(0),
                 region: region2,
             },
         );
@@ -807,10 +774,12 @@ mod tests {
         }
     }
 
-    /// A rewind to the stroke's baseline invalidates every slot but keeps
-    /// what each holds: the baseline outside its stale rect and the
-    /// discarded dabs, so the next save copies those plus the dabs replayed
-    /// since, not the whole frame. A slot with unknown content stays so.
+    /// A divergence no slot precedes rewinds to the stroke's baseline: a
+    /// whole-scratch reset and a replay from vertex 0, undoing every dab.
+    /// It invalidates every slot but keeps what each holds: the baseline
+    /// outside its stale rect and the discarded dabs, so the next save
+    /// copies those plus the dabs replayed since, not the whole frame. A
+    /// slot with unknown content stays so.
     #[test]
     fn a_baseline_rewind_keeps_slot_content() {
         let mut store = SavePointStore::new();
@@ -823,8 +792,14 @@ mod tests {
         seed_content(&mut ring, 2, 4, frame);
         ring.slots[1].frame = frame;
         let discarded = store.full_bbox().unwrap();
-        ring.rewind_to_baseline(discarded);
-        assert!(!ring.has_any_valid());
+        let baseline = ring.find_before(1, &store);
+        assert_eq!(baseline.resume_vi, 0);
+        assert!(baseline.render_state.is_none());
+        assert_eq!(baseline.rewind.save_point_index, None);
+        assert_eq!(baseline.rewind.region, discarded);
+        assert_eq!(baseline.reset, Some(BaselineReset::Whole));
+        ring.invalidate_from(1, baseline.rewind);
+        assert_eq!(ring.newest_vector_index(), None);
         assert_eq!(content_of(&ring, 0), Some((None, discarded)));
         assert_eq!(content_of(&ring, 2), Some((None, discarded)));
         assert_eq!(content_of(&ring, 1), None);
@@ -924,7 +899,7 @@ mod tests {
 
         // Rewind to index 0: dab 1 is discarded. The frame covers the
         // region, so no reset; the restore writes the slot's zeros over B.
-        let found = ring.find_before(1, &store).unwrap();
+        let found = ring.find_before(1, &store);
         assert_eq!(found.rewind.region, b);
         assert_eq!(found.reset, None);
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -941,7 +916,7 @@ mod tests {
         // Dab 2 covers B, so a rewind to index 1 restores B from that slot.
         paint(d, 0xDD);
         store.push(d, 2, cp());
-        let found = ring.find_before(2, &store).unwrap();
+        let found = ring.find_before(2, &store);
         assert_eq!(found.rewind.region, d);
         let mut encoder = device.create_command_encoder(&Default::default());
         ring.restore(&mut encoder, &frame, &[], &found);
@@ -968,7 +943,8 @@ mod tests {
 
     /// `find_before` reports the dabs after the checkpoint as the region
     /// to restore, and asks for a reset only when the slot's frame does
-    /// not cover it.
+    /// not cover it; with no slot before the divergence it reports the
+    /// baseline.
     #[test]
     fn find_before_reports_region_and_reset() {
         let mut store = SavePointStore::new();
@@ -977,22 +953,76 @@ mod tests {
         }
         let mut ring = CheckpointRing::new();
         seed_content(&mut ring, 0, 1, r(0, 0, 256, 256));
-        let found = ring.find_before(2, &store).expect("slot at 1 precedes 2");
-        assert_eq!(found.vector_index, 1);
-        assert_eq!(found.rewind.save_point_index, 1);
+        let found = ring.find_before(2, &store);
+        assert_eq!(found.resume_vi, 2);
+        assert_eq!(found.rewind.save_point_index, Some(1));
         assert_eq!(found.rewind.region, r(200, 0, 110, 10));
-        assert_eq!(found.reset, Some(r(200, 0, 110, 10)));
+        assert_eq!(found.reset, Some(BaselineReset::Region(r(200, 0, 110, 10))));
 
         ring.slots[0].frame = r(0, 0, 512, 256);
-        let found = ring.find_before(2, &store).unwrap();
+        let found = ring.find_before(2, &store);
         assert_eq!(found.reset, None, "the frame covers the rewound region");
 
-        assert!(ring.find_before(1, &store).is_none());
+        let baseline = ring.find_before(1, &store);
+        assert_eq!(baseline.resume_vi, 0);
+        assert_eq!(baseline.rewind.save_point_index, None);
+        assert_eq!(baseline.rewind.region, store.full_bbox().unwrap());
+        assert_eq!(baseline.reset, Some(BaselineReset::Whole));
+    }
+
+    /// A rewind counts as needless only when it replays from the baseline
+    /// although its window ends more than a spacing past the start.
+    #[test]
+    fn a_needless_replay_is_a_baseline_one_the_window_did_not_force() {
+        let mut store = SavePointStore::new();
+        for i in 0..4 {
+            store.push(r(i as i32 * 10, 0, 10, 10), i, cp());
+        }
+        let mut ring = CheckpointRing::new();
+        let baseline = ring.find_before(3, &store);
+        // A window reaching vertex 1 with a spacing of 1: the start is
+        // within reach.
+        assert!(!baseline.replays_needlessly(6, 5));
+        // Deep into a long stroke, the window ends far past the start.
+        assert!(baseline.replays_needlessly(500, 161));
+        seed_content(&mut ring, 0, 1, r(0, 0, 256, 256));
+        assert!(!ring.find_before(3, &store).replays_needlessly(500, 161));
+    }
+
+    /// An appending render lays checkpoints from the newest one: across the
+    /// range, tip included, from the baseline when the ring is empty, even
+    /// for a single vertex; at the tip once it is a spacing past a slot.
+    #[test]
+    fn appended_vertices_are_checkpointed_from_the_newest_checkpoint() {
+        let mut ring = CheckpointRing::new();
+        // max_div 14: spacing 2.
+        assert_eq!(ring.boundaries_after_append(0, 0, 0), vec![0]);
+        assert_eq!(ring.boundaries_after_append(1, 1, 14), vec![1]);
+        assert_eq!(ring.boundaries_after_append(0, 9, 14), vec![2, 4, 6, 8, 9]);
+        assert_eq!(ring.boundaries_after_append(5, 9, 14), vec![6, 8, 9]);
+        seed(&mut ring, &[10]);
+        assert_eq!(
+            ring.boundaries_after_append(11, 11, 14),
+            Vec::<usize>::new()
+        );
+        assert_eq!(ring.boundaries_after_append(11, 12, 14), vec![12]);
+    }
+
+    /// The density goal the eviction policy serves: a valid slot below the
+    /// deepest index a divergence can reach, `tip - max_div`, so the
+    /// deepest rewind resumes from a slot rather than the baseline. Vacuous
+    /// while that index is within a spacing of the stroke's start, where
+    /// the baseline serves as well
+    /// ([`CheckpointRestore::replays_needlessly`]).
+    fn slot_below_reach(ring: &CheckpointRing, tip: usize, max_div: usize) -> bool {
+        let reach = tip.saturating_sub(max_div);
+        reach <= CheckpointRing::spacing(max_div)
+            || ring.slots.iter().any(|s| s.valid && s.vector_index < reach)
     }
 
     /// Seed the ring's valid slots with the given `vi` values. Test-only;
-    /// `pick_slot` and `has_anchor` only read `vector_index` and `valid`, so
-    /// the other slot fields can stay at their defaults.
+    /// `pick_slot` and `slot_below_reach` only read `vector_index` and
+    /// `valid`, so the other slot fields can stay at their defaults.
     fn seed(ring: &mut CheckpointRing, vis: &[usize]) {
         assert!(
             vis.len() <= ring.slots.len(),
@@ -1030,9 +1060,9 @@ mod tests {
 
     /// Regression for defect 2. With `{0, 9, 18, …, 63}` filling all 8
     /// slots and `tip=72, max_div=65`, the anchor boundary is 7. The
-    /// only slot with `vi ≤ 7` is `vi=0`; evicting it would lose
-    /// coverage. The old `min_by_key(vector_index)` policy did exactly
-    /// that; the new policy must protect the anchor.
+    /// only slot with `vi ≤ 7` is `vi=0`; evicting it would lose the slot
+    /// below the reach. The old `min_by_key(vector_index)` policy did
+    /// exactly that; the new policy must protect the anchor.
     #[test]
     fn pick_slot_preserves_sole_anchor() {
         let mut ring = CheckpointRing::new();
@@ -1063,24 +1093,24 @@ mod tests {
         let new_vi = 90;
         let picked = ring.pick_slot(tip, max_div, new_vi);
         // The lowest slot is now a candidate. We don't pin which slot wins
-        // (any eviction that keeps coverage is acceptable), but the
+        // (any eviction that keeps a slot below the reach is acceptable), but the
         // resulting ring must still have an anchor.
         let evicted_vi = ring.slots[picked].vector_index;
         // Simulate the save: replace evicted with new_vi.
         ring.slots[picked].vector_index = new_vi;
         assert!(
-            ring.has_anchor(tip, max_div),
-            "anchor invariant lost after evicting vi={evicted_vi}, slots={:?}",
+            slot_below_reach(&ring, tip, max_div),
+            "no slot below the reach after evicting vi={evicted_vi}, slots={:?}",
             vis_sorted(&ring)
         );
     }
 
     /// Long simulation: walk the tip forward, save at every spacing step,
-    /// and assert the coverage invariant holds after every save. This
+    /// and assert a slot stays below the window's reach after every save. This
     /// catches both the original "evict-lowest" failure mode and any
     /// future eviction regressions.
     #[test]
-    fn coverage_invariant_holds_over_long_run() {
+    fn a_slot_stays_below_reach_over_long_run() {
         let mut ring = CheckpointRing::new();
         let max_div = 65;
         let spacing = CheckpointRing::spacing(max_div); // 9
@@ -1091,8 +1121,8 @@ mod tests {
             ring.slots[picked].vector_index = new_vi;
             ring.slots[picked].valid = true;
             assert!(
-                ring.has_anchor(tip, max_div),
-                "anchor invariant lost at step={step}, tip={tip}, slots={:?}",
+                slot_below_reach(&ring, tip, max_div),
+                "no slot below the reach at step={step}, tip={tip}, slots={:?}",
                 vis_sorted(&ring)
             );
         }
@@ -1100,7 +1130,7 @@ mod tests {
 
     /// Edge cases: tiny max_div windows.
     #[test]
-    fn coverage_invariant_holds_with_small_window() {
+    fn a_slot_stays_below_reach_with_small_window() {
         for &max_div in &[0usize, 1, 2, 3, 5] {
             let mut ring = CheckpointRing::new();
             let spacing = CheckpointRing::spacing(max_div).max(1);
@@ -1111,8 +1141,8 @@ mod tests {
                 ring.slots[picked].vector_index = new_vi;
                 ring.slots[picked].valid = true;
                 assert!(
-                    ring.has_anchor(tip, max_div),
-                    "anchor invariant lost at max_div={max_div}, step={step}, tip={tip}, \
+                    slot_below_reach(&ring, tip, max_div),
+                    "no slot below the reach at max_div={max_div}, step={step}, tip={tip}, \
                      slots={:?}",
                     vis_sorted(&ring)
                 );
@@ -1122,10 +1152,10 @@ mod tests {
 
     /// Realistic save pattern: divergence at random points within the
     /// window triggers a restore + segmented re-render. Each segment
-    /// boundary is a save. The ring must keep coverage across the
+    /// boundary is a save. The ring must keep a slot below the reach across the
     /// restore + re-save cycle.
     #[test]
-    fn coverage_invariant_holds_with_segment_boundary_pattern() {
+    fn a_slot_stays_below_reach_with_segment_boundary_pattern() {
         let mut ring = CheckpointRing::new();
         let max_div = 65usize;
 
@@ -1146,7 +1176,7 @@ mod tests {
             ring.invalidate_from(
                 div_idx,
                 Rewind {
-                    save_point_index: 0,
+                    save_point_index: Some(0),
                     region: CanvasRect::empty(),
                 },
             );
@@ -1163,17 +1193,18 @@ mod tests {
                 seg_start = boundary + 1;
             }
             assert!(
-                ring.has_anchor(tip, max_div),
-                "anchor invariant lost at step={step}, tip={tip}, div_idx={div_idx}, \
+                slot_below_reach(&ring, tip, max_div),
+                "no slot below the reach at step={step}, tip={tip}, div_idx={div_idx}, \
                  start_vi={start_vi}, slots={:?}",
                 vis_sorted(&ring)
             );
-            // Density: every reachable div_idx in [tip-max_div, tip] should
-            // find a slot strictly before it (no `find_before` returning
-            // None within the window).
+            // Density: every reachable div_idx in [tip-max_div, tip] more than
+            // a spacing past the start should find a slot strictly before
+            // it, rather than replaying from the baseline.
+            let spacing = CheckpointRing::spacing(max_div);
             for d in tip.saturating_sub(max_div)..=tip {
                 let has = ring.slots.iter().any(|s| s.valid && s.vector_index < d);
-                if d > 0 {
+                if d > spacing {
                     assert!(
                         has,
                         "no slot with vi < {d} after step={step}, tip={tip}, slots={:?}",

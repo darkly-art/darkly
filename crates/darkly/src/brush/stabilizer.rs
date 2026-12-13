@@ -273,7 +273,7 @@ impl StabilizerAlgorithm for PredictingStabilizer {
 
     /// The inner window widened by the constant predicted count, so the
     /// checkpoint ring spaces its snapshots deep enough to rewind over the
-    /// predicted region and the engine's coverage assert still holds.
+    /// predicted region from a checkpoint rather than the baseline.
     fn max_divergence_window(&self) -> usize {
         self.inner.max_divergence_window() + self.predicted_points()
     }

@@ -36,6 +36,16 @@ pub struct RenderCheckpoint {
     pub stamp_angle: Option<f32>,
 }
 
+/// What part of the stroke scratch returns to the terminal's baseline, the
+/// state its stroke prologue leaves the scratch in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BaselineReset {
+    /// The whole scratch.
+    Whole,
+    /// A canvas-space rect, clipped to the paint target.
+    Region(crate::coord::CanvasRect),
+}
+
 /// Distance in CSS pixels below which a stabilized point is considered
 /// unchanged since it was rendered. The engine scales it to canvas pixels at
 /// the stroke's zoom when it builds the [`StrokeEngine`].
@@ -495,6 +505,14 @@ impl StrokeEngine {
         }
     }
 
+    /// Whether a later render can still move a vertex already rendered:
+    /// the stabilizer reaches back, or settling the stroke's ends can still
+    /// rewrite one. A stroke that cannot diverge never rewinds, so it needs
+    /// no checkpoints.
+    pub fn can_diverge(&self) -> bool {
+        self.stabilizer.max_divergence_window() > 0 || (self.settle.is_some() && !self.pen_up_fed)
+    }
+
     /// The first stabilized vertex settling can still change, at the next
     /// event or the pen-up: the vertices from the one on the segment into
     /// the first raw sample whose settled pressure is not final
@@ -540,6 +558,15 @@ impl StrokeEngine {
         self.last_dab_pos = checkpoint.last_dab_pos;
         self.dab_count = checkpoint.dab_count;
         self.stamp_angle = checkpoint.stamp_angle;
+    }
+
+    /// Rewind the render state to a checkpoint's, or to the stroke's start
+    /// for the baseline (`None`).
+    pub fn rewind_render_state(&mut self, checkpoint: Option<&RenderCheckpoint>) {
+        match checkpoint {
+            Some(checkpoint) => self.restore_render_state(checkpoint),
+            None => self.reset_render_state(),
+        }
     }
 
     /// Reset rendering state for a full re-render from scratch.
@@ -836,6 +863,27 @@ impl StrokeEngine {
             self.runner.flush_dabs(gpu);
             gpu.submit_and_continue("brush-dab-cap-flush");
         }
+    }
+
+    /// Return `reset`'s part of the scratch to the terminal's baseline: the
+    /// stroke prologue over the whole scratch, or over one canvas rect
+    /// clipped to the paint target. A rewind resets what its checkpoint
+    /// does not hold; growth resets the area the scratch just gained.
+    pub fn reset_to_baseline(&mut self, gpu: &mut BrushGpuContext, reset: BaselineReset) {
+        let region = match reset {
+            BaselineReset::Whole => None,
+            BaselineReset::Region(rect) => {
+                let Some(rect) = gpu
+                    .stroke
+                    .as_ref()
+                    .and_then(|s| s.paint_target.canvas_frame().canvas_to_layer_rect(rect))
+                else {
+                    return;
+                };
+                Some(rect)
+            }
+        };
+        self.begin_stroke(gpu, region);
     }
 
     /// Delegate the stroke-start / rewind-boundary lifecycle hook to every

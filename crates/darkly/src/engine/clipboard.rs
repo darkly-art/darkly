@@ -464,11 +464,7 @@ impl DarklyEngine {
         active_layer_id: Option<LayerId>,
     ) -> Option<LayerId> {
         let clip = LayerClipboard::from_json(json).ok()?;
-        let pixels = clip.decode_pixels().ok()?;
-        let expected_len = (clip.bounds.width * clip.bounds.height * 4) as usize;
-        if pixels.len() != expected_len {
-            return None;
-        }
+        let pixels = clip.decode_rgba()?;
 
         let id = self.paste_image(
             clip.bounds.width,

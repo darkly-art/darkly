@@ -14,6 +14,8 @@
 //!    draw, the second dab would re-read the pre-stroke and the
 //!    compounding would vanish.
 
+mod common;
+
 use std::sync::{Arc, OnceLock};
 
 use darkly::brush::compile_graph;
@@ -248,5 +250,43 @@ fn blur_second_pass_compounds() {
         "a second overlapping blur pass must compound (read the first \
          pass's writeback through the per-dab barrier and soften further): \
          one pass left {v1}, two passes left {v2}"
+    );
+}
+
+/// A Blur stroke on a mask that wanders off the canvas grows the mask. The
+/// scratch grows with it, and blur's commit writes the whole scratch back,
+/// so the area the scratch gains must hold blur's baseline (the mask as it
+/// was, revealed) rather than zeros. Blurring a uniformly revealed mask
+/// changes nothing, so every texel, grown ones included, must still reveal.
+/// A frame per event makes the stroke rewind after the growth too, through
+/// the checkpoint ring's reset of what its slots do not cover.
+#[test]
+fn a_blur_stroke_that_grows_a_mask_keeps_it_revealed() {
+    let mut engine = common::new_engine((CANVAS, CANVAS), "Blur", 0.4);
+    let layer = engine.add_raster_layer(None);
+    engine.add_mask(layer).expect("add mask");
+    let mask = engine.host_mask_id(layer).expect("mask filter id");
+    engine.test_set_exact_divergence();
+    engine.begin_stroke(mask).unwrap();
+    let events = 40;
+    for i in 0..events {
+        let x = 64.0 + 236.0 * i as f32 / (events - 1) as f32;
+        engine.stroke_to(common::event(x, 64.0, i as f64 * 8.0));
+        engine.render(0.0);
+    }
+    engine.end_stroke();
+    engine.test_flush_readbacks();
+
+    let texels = engine.test_readback_mask(layer);
+    assert!(
+        texels.len() > (CANVAS * CANVAS) as usize,
+        "the stroke must grow the mask, or this proves nothing"
+    );
+    let concealed = texels.iter().filter(|&&v| v != 255).count();
+    assert_eq!(
+        concealed,
+        0,
+        "{concealed} of {} mask texels no longer reveal after blurring a revealed mask",
+        texels.len()
     );
 }

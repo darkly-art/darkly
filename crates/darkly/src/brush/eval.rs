@@ -1206,8 +1206,8 @@ impl BrushGraphRunner {
     ///
     /// The prologue is driven by the [`crate::brush::node::Lifecycle`]
     /// each node's registration declares: clearing the scratch to
-    /// transparent (paint, watercolor) or seeding it from the
-    /// pre-stroke snapshot (blur, liquify). This lives here, not in
+    /// transparent (paint, watercolor, liquify) or seeding it from the
+    /// pre-stroke snapshot (blur). This lives here, not in
     /// each terminal's `begin_stroke`, so adding a new terminal can't
     /// silently drift from the established lifecycles. The pending-dab
     /// queue is also reset here for the same reason: every terminal

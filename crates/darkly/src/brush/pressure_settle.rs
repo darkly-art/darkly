@@ -86,12 +86,13 @@ impl PressureSettle {
         raws.iter().position(|r| r.time >= first + self.secs)
     }
 
-    /// The last sample at least the settle time before the latest time any
-    /// sample of `raws` carries, or 0 if none is. Measured from the latest
-    /// time rather than the last sample's, so a timestamp that runs backwards
-    /// cannot move the boundary back.
+    /// The last sample at least the settle time before the last sample, or
+    /// 0 if none is. Sample times never decrease: the stroke record holds
+    /// them so ([`StrokeRecord::push`](super::paint_info::StrokeRecord::push)).
     fn end_boundary(&self, raws: &[PaintInformation]) -> usize {
-        let latest = raws.iter().fold(f32::MIN, |t, r| t.max(r.time));
+        let Some(latest) = raws.last().map(|r| r.time) else {
+            return 0;
+        };
         raws.iter()
             .rposition(|r| r.time <= latest - self.secs)
             .unwrap_or(0)
@@ -257,11 +258,10 @@ mod tests {
 
     /// Appending samples one at a time, the first sample a later sample or a
     /// pen-up can change never decreases and never passes the first sample
-    /// a pen-up then rewrites, even when a timestamp runs backwards.
+    /// a pen-up then rewrites.
     #[test]
     fn the_final_prefix_never_shrinks_and_never_passes_a_rewrite() {
-        let mut drawn = wavering(300);
-        drawn[150].time -= 3.0 * DT;
+        let drawn = wavering(300);
         let mut previous = 0;
         for len in 1..=drawn.len() {
             let raws = &drawn[..len];

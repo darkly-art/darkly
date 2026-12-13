@@ -1172,11 +1172,10 @@ impl DarklyEngine {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn test_transform_commit_observables(&self) -> (usize, usize, bool) {
+    pub fn test_transform_commit_observables(&self) -> (usize, usize) {
         (
             self.undo_stack.test_undo_len(),
             self.readbacks.pending_count(),
-            self.pending_selection_snapshot.is_some(),
         )
     }
 
