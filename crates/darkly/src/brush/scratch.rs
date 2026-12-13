@@ -10,8 +10,9 @@
 //! - **Write side** (`write_texture`): dabs render here.  Sized to the layer
 //!   so every layer-local pixel a dab can land on is addressable.  Grows
 //!   when the layer grows (via [`Scratch::grow_write`], driven from
-//!   `painting.rs::ensure_layer_covers_dab`).  Contents preserved on grow
-//!   (in-flight stroke pixels mustn't be lost).
+//!   `painting.rs::ensure_layer_covers`).  Existing contents are preserved
+//!   on grow (in-flight stroke pixels mustn't be lost); the area gained is
+//!   then reset to the terminal's baseline by the caller.
 //!
 //! - **Read mirror** (`read_mirror_texture`): a per-dab snapshot of the
 //!   write side under the dab's footprint.  Sized to the largest dab
@@ -436,7 +437,7 @@ impl Scratch {
 
     /// Stroke-prologue helper: clear the write side to fully transparent
     /// in a single attachment-clear render pass. Used by terminals whose
-    /// composite accumulates from zero (paint, watercolor); see
+    /// scratch accumulates from zero (paint, watercolor, liquify); see
     /// [`crate::brush::node::Lifecycle::ClearScratchToTransparent`]. The
     /// framework calls this during `BrushGraphRunner::begin_stroke` based
     /// on the terminal's declared lifecycle, so the four terminals no
@@ -457,7 +458,7 @@ impl Scratch {
     /// Stroke-prologue helper: copy a full-canvas pre-stroke snapshot
     /// into the write side so the eventual scratch→layer commit
     /// reproduces unchanged pixels verbatim. Used by terminals whose
-    /// commit blits the entire scratch (blur, liquify); see
+    /// commit blits the entire scratch (blur); see
     /// [`crate::brush::node::Lifecycle::SeedScratchFromPreStroke`].
     ///
     /// Caller is responsible for confirming the source matches the
@@ -615,6 +616,12 @@ impl Scratch {
     /// write bind group.  Resets the read-origin cache because the layer-
     /// local coordinate frame has shifted.
     ///
+    /// The area gained starts zeroed. That is not every terminal's
+    /// baseline (blur's is the pre-stroke layer), and the scratch does not
+    /// know which terminal it serves, so the caller resets that area
+    /// through the terminal's prologue
+    /// ([`StrokeEngine::reset_to_baseline`](super::stroke_engine::StrokeEngine::reset_to_baseline)).
+    ///
     /// The read mirror is **not** touched: its size is footprint-driven,
     /// not layer-driven, and the layer growth doesn't change what footprint
     /// the next dab will request.  The next `sync_read_mirror` call will
@@ -639,9 +646,8 @@ impl Scratch {
             create_write_texture(device, target_w, target_h, self.format, self.pass);
 
         // Copy existing scratch contents into the new texture at the
-        // canvas-anchored offset.  Old regions outside the source rect
-        // start as transparent (texture default), which is exactly the
-        // pre-stroke state of pixels that didn't exist before growth.
+        // canvas-anchored offset.  The area outside the source rect starts
+        // zeroed (texture default) until the caller resets it.
         let had_pixels = self.write_w > 0 && self.write_h > 0;
         if had_pixels {
             crate::gpu::blit_region(

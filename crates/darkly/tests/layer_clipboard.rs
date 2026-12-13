@@ -182,3 +182,30 @@ fn rich_copy_that_reads_nothing_does_not_leak_metadata_into_the_next_copy() {
         "a plain cut carries no layer payload"
     );
 }
+
+/// A rich-layer envelope comes off the system clipboard, so its bounds are
+/// external data. Bounds whose pixel count overflows are a malformed
+/// envelope: the paste declines, it does not crash.
+#[test]
+fn a_rich_paste_with_overflowing_bounds_declines() {
+    use darkly::clipboard::{ClipboardRect, LayerClipboard, LAYER_CLIPBOARD_SCHEMA_VERSION};
+    let json = LayerClipboard {
+        schema_version: LAYER_CLIPBOARD_SCHEMA_VERSION,
+        name: "Huge".into(),
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        blend_mode: "normal".into(),
+        bounds: ClipboardRect {
+            x: 0,
+            y: 0,
+            width: 65536,
+            height: 65536,
+        },
+        pixels_b64: String::new(),
+        mask: None,
+    }
+    .to_json();
+    let mut engine = test_engine(32, 32);
+    assert_eq!(engine.paste_layer_rich(&json, None), None);
+}

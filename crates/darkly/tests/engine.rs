@@ -5369,7 +5369,7 @@ fn isolated_selected_mask_transform_commit_uses_canvas_window_frame() {
 }
 
 // ============================================================================
-// Checkpoint ring: coverage invariant on a long stabilized stroke
+// Checkpoint ring: no replay from the baseline on a long stabilized stroke
 // ============================================================================
 
 /// Regression for the checkpoint ring coverage architecture.
@@ -5382,10 +5382,9 @@ fn isolated_selected_mask_transform_commit_uses_canvas_window_frame() {
 /// instead of the `O(window/8)` slice the architecture promises.
 ///
 /// This test paints a long curving stroke at full Laplacian strength and
-/// asserts that `full_rerender_events == 0`. With the redesign the
-/// coverage invariant (at least one valid slot with
-/// `vi < tip_vi − max_divergence_window`) holds after every save, so
-/// `restore_before` always finds a checkpoint.
+/// asserts that `full_rerender_events == 0`: the eviction policy keeps a
+/// valid slot below `tip_vi - max_divergence_window`, so no rewind replays
+/// the stroke from its baseline.
 #[test]
 fn long_stabilized_stroke_no_fallback() {
     let (w, h) = (512, 512);
@@ -5393,7 +5392,7 @@ fn long_stabilized_stroke_no_fallback() {
     let layer_id = engine.add_raster_layer(None);
 
     // Default brush (shape + stamp + color_output) is enough to exercise
-    // the checkpoint ring's coverage invariant; this test is about the
+    // the checkpoint ring's eviction policy; this test is about the
     // stabilizer's full-rerender fallback, not anything scatter-specific.
     let settings_id = find_node_id(&engine, brush_settings::TYPE_ID);
     // Full-strength stabilization: the Laplacian's window is its sweep count
@@ -5440,9 +5439,8 @@ fn long_stabilized_stroke_no_fallback() {
     assert_eq!(
         engine.test_stroke_full_rerender_events(),
         0,
-        "long stabilized stroke must not trigger any mid-stroke full \
-         re-render fallback; the coverage invariant guarantees \
-         `restore_before` succeeds for every reachable divergence index"
+        "long stabilized stroke must not replay from its baseline: a slot \
+         below the window's reach serves every reachable divergence index"
     );
 }
 
@@ -5850,11 +5848,11 @@ fn prediction_leaves_no_stale_committed_dab() {
 }
 
 /// T-G: with prediction on, the divergence window widened by the predicted
-/// count keeps the checkpoint ring's coverage invariant. A long curving stroke
-/// at full stabilization + prediction must trigger no mid-stroke full re-render
-/// fallback, and (in debug builds) the painting.rs `debug_assert!(k >= earliest)`
-/// coverage guard must not fire; the forced divergence at the prediction
-/// boundary stays inside the widened window by construction.
+/// count keeps a checkpoint below every reachable divergence. A long curving
+/// stroke at full stabilization + prediction must not replay from its
+/// baseline, and (in debug builds) `find_divergence`'s window assert must not
+/// fire; the forced divergence at the prediction boundary stays inside the
+/// widened window by construction.
 #[test]
 fn predicted_stroke_keeps_checkpoint_coverage() {
     let (w, h) = (512, 512);

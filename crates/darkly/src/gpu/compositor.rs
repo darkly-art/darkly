@@ -2998,7 +2998,12 @@ impl Compositor {
 
         queue.submit(std::iter::once(encoder.finish()));
 
-        debug_assert_eq!(
+        // A composite that bumped its own inputs would reschedule itself
+        // every frame: a performance failure the next frame survives, so it
+        // is checked across the whole test suite and never in a shipped
+        // build.
+        #[cfg(any(test, feature = "testing"))]
+        assert_eq!(
             self.revisions.latest_composite_input(),
             composite_input_at_capture,
             "a composite must not bump its own inputs: only `targets` may move during the walk"

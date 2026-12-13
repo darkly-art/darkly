@@ -119,7 +119,9 @@ Three independent reasons every stroke needs this pair:
    again, so each terminal re-initialises its scratch however it wants:
    clear, re-copy the layer, whatever. On a partial rewind it calls the
    same hook over just the rewound region, when the checkpoint's frame
-   does not cover it.
+   does not cover it. When the layer grows mid-stroke, the hook runs over
+   the area the scratch gained, so outside every dab the scratch always
+   holds the terminal's baseline.
 3. **Atomic commit per event.** The artist only sees changes land when the
    active terminal's `commit` hook writes to the layer. That boundary lets
    commit apply blend modes (paint/erase), replace wholesale (warp), or

@@ -23,6 +23,7 @@ use crate::document::SelectionMode;
 use crate::gpu::layer_readback::{self, LayerReadbackExtent};
 use crate::gpu::overlay::{OverlayPrimitive, FLAG_CANVAS_SPACE, KIND_DASHED_LINE};
 use crate::gpu::readback;
+use crate::gpu::region_store::Snapshot;
 use crate::gpu::selection::{CombineMode, MorphOp};
 use crate::layer::LayerId;
 use crate::mask::RasterizedMask;
@@ -315,11 +316,9 @@ impl DarklyEngine {
             return;
         }
 
-        let was_active = self.has_selection();
-        // Magic wand operates on full-canvas data, so reserve a full-canvas undo rect.
-        let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
-
+        // The selection changes, and its undo step is recorded, when the
+        // readback lands (`apply_selection_full`), so an op run in between
+        // records its own step first.
         let pt = self.paint_target(id).unwrap();
         let mut encoder = self
             .gpu
@@ -333,7 +332,6 @@ impl DarklyEngine {
         self.readbacks.submit(
             request,
             ReadbackContext::MagicWand {
-                was_active,
                 node_id: id,
                 seed_canvas,
                 tolerance,
@@ -345,7 +343,6 @@ impl DarklyEngine {
 
     pub(crate) fn complete_magic_wand(
         &mut self,
-        was_active: bool,
         _node_id: LayerId,
         seed_canvas: crate::coord::CanvasPoint,
         tolerance: u8,
@@ -354,7 +351,7 @@ impl DarklyEngine {
         pixels: Vec<u8>,
     ) {
         let fill_mask = extent.flood_fill_to_canvas_mask(&pixels, seed_canvas, tolerance);
-        self.apply_selection_full(fill_mask, mode, was_active);
+        self.apply_selection_full(fill_mask, mode);
     }
 
     /// Load a node's per-pixel opacity as the selection - Krita's "select
@@ -373,12 +370,6 @@ impl DarklyEngine {
             return;
         }
 
-        let was_active = self.has_selection();
-        // Whole-layer coverage lands anywhere in the window, so reserve a
-        // full-canvas undo rect.
-        let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
-
         let pt = self.paint_target(id).unwrap();
         let mut encoder = self
             .gpu
@@ -389,20 +380,17 @@ impl DarklyEngine {
         let (request, extent) =
             layer_readback::request_layer_readback(&self.gpu.device, &mut encoder, &pt);
         self.gpu.queue.submit([encoder.finish()]);
-        self.readbacks.submit(
-            request,
-            ReadbackContext::AlphaToSelection { was_active, extent },
-        );
+        self.readbacks
+            .submit(request, ReadbackContext::AlphaToSelection { extent });
     }
 
     pub(crate) fn complete_alpha_to_selection(
         &mut self,
-        was_active: bool,
         extent: LayerReadbackExtent,
         pixels: Vec<u8>,
     ) {
         let mask = extent.opacity_to_canvas_mask(&pixels);
-        self.apply_selection_full(mask, SelectionMode::Replace, was_active);
+        self.apply_selection_full(mask, SelectionMode::Replace);
     }
 
     #[handler]
@@ -431,7 +419,7 @@ impl DarklyEngine {
             .selection_pixel_bounds()
             .map(selection_undo_frame_rect)
             .unwrap_or_else(|| self.selection_full_canvas_rect());
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
         let was_active = self.has_selection();
 
         let bounds = self.selection_pixel_bounds();
@@ -442,7 +430,7 @@ impl DarklyEngine {
         self.set_selection_active(false);
         self.invalidate_selection_cpu_cache();
 
-        let entry = self.commit_selection_undo_entry()?;
+        let entry = self.commit_selection_undo_entry(snapshot)?;
         self.clear_channel_overlay(OverlayChannel::Selection);
         Some((was_active, entry))
     }
@@ -453,7 +441,7 @@ impl DarklyEngine {
             return;
         }
         let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
         let was_active = self.has_selection();
 
         let w = self.doc.width;
@@ -467,7 +455,7 @@ impl DarklyEngine {
         };
         self.upload_selection_replace(&mask);
 
-        self.commit_selection_undo(was_active);
+        self.commit_selection_undo(snapshot, was_active);
         self.generate_contours_from_mask(&mask);
     }
 
@@ -477,7 +465,7 @@ impl DarklyEngine {
             return;
         }
         let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
         let was_active = self.has_selection();
 
         if let Some(state) = self.compositor.selection_state_mut() {
@@ -488,7 +476,7 @@ impl DarklyEngine {
         }
         self.set_selection_pixel_bounds(None);
         self.invalidate_selection_cpu_cache();
-        self.commit_selection_undo(was_active);
+        self.commit_selection_undo(snapshot, was_active);
         self.kick_selection_readback();
     }
 
@@ -513,12 +501,12 @@ impl DarklyEngine {
             return;
         }
         let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
         let was_active = self.has_selection();
         if let Some(state) = self.compositor.selection_state_mut() {
             self.selection_pipelines.border(&self.gpu, state, radius);
         }
-        self.finish_selection_edit(was_active);
+        self.finish_selection_edit(snapshot, was_active);
     }
 
     /// Smooth the active selection: a morphological open then close (`erode N →
@@ -530,12 +518,12 @@ impl DarklyEngine {
             return;
         }
         let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
         let was_active = self.has_selection();
         self.run_morph_steps(MorphOp::Erode, radius);
         self.run_morph_steps(MorphOp::Dilate, 2 * radius);
         self.run_morph_steps(MorphOp::Erode, radius);
-        self.finish_selection_edit(was_active);
+        self.finish_selection_edit(snapshot, was_active);
     }
 
     /// Feather (Gaussian-blur) the active selection edge by `radius` pixels.
@@ -565,10 +553,10 @@ impl DarklyEngine {
             return;
         }
         let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
         let was_active = self.has_selection();
         self.run_morph_steps(op, radius);
-        self.finish_selection_edit(was_active);
+        self.finish_selection_edit(snapshot, was_active);
     }
 
     /// Run `count` single-pixel morphology steps over the selection mask,
@@ -598,7 +586,7 @@ impl DarklyEngine {
     /// feather / antialias.
     fn blur_selection(&mut self, radius: f32) {
         let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
         let was_active = self.has_selection();
         let sigma = radius * 0.5;
         let krad = radius.ceil() as i32;
@@ -617,16 +605,16 @@ impl DarklyEngine {
                 });
             }
         }
-        self.finish_selection_edit(was_active);
+        self.finish_selection_edit(snapshot, was_active);
     }
 
     /// Post-edit bookkeeping shared by the GPU selection-modify ops: drop the
     /// cached pixel bounds and CPU mirror (an async readback repopulates them),
     /// commit the undo step, and kick the readback for marching ants.
-    fn finish_selection_edit(&mut self, was_active: bool) {
+    fn finish_selection_edit(&mut self, snapshot: Option<Snapshot>, was_active: bool) {
         self.set_selection_pixel_bounds(None);
         self.invalidate_selection_cpu_cache();
-        self.commit_selection_undo(was_active);
+        self.commit_selection_undo(snapshot, was_active);
         self.kick_selection_readback();
     }
 
@@ -648,7 +636,7 @@ impl DarklyEngine {
         }
         let was_active = self.has_selection();
         let rect = self.selection_undo_rect_for_shape([mask.x, mask.y, mask.width, mask.height]);
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
 
         match mode {
             SelectionMode::Replace => {
@@ -670,7 +658,7 @@ impl DarklyEngine {
             }
         }
 
-        self.commit_selection_undo(was_active);
+        self.commit_selection_undo(snapshot, was_active);
     }
 
     /// Generate marching ants contours directly from a RasterizedMask (no readback).
@@ -709,16 +697,18 @@ impl DarklyEngine {
         self.push_merged_overlay();
     }
 
-    /// Apply a full-canvas R8 buffer (from magic wand, mask-to-selection).
-    pub(crate) fn apply_selection_full(
-        &mut self,
-        shape_pixels: Vec<u8>,
-        mode: SelectionMode,
-        was_active: bool,
-    ) {
+    /// Apply a full-canvas R8 buffer (from magic wand, alpha to selection)
+    /// as one undo step. The step is recorded here, where the change lands,
+    /// rather than when an asynchronous op was requested, so it undoes to
+    /// the selection as it stood just before, whatever ran in between.
+    pub(crate) fn apply_selection_full(&mut self, shape_pixels: Vec<u8>, mode: SelectionMode) {
         if !self.resolve_pending_edits() {
             return;
         }
+        let was_active = self.has_selection();
+        // A full-canvas shape lands anywhere in the window.
+        let rect = self.selection_full_canvas_rect();
+        let snapshot = self.save_selection_for_undo(rect);
         match mode {
             SelectionMode::Replace => {
                 self.upload_selection_replace_full(&shape_pixels);
@@ -728,7 +718,7 @@ impl DarklyEngine {
             }
         }
 
-        self.commit_selection_undo(was_active);
+        self.commit_selection_undo(snapshot, was_active);
         self.kick_selection_readback();
     }
 
@@ -803,12 +793,12 @@ impl DarklyEngine {
 
     // --- Undo helpers ---
 
-    pub(crate) fn save_selection_for_undo(&mut self, rect: CanvasRect) {
-        let frame = match self.compositor.selection_state() {
-            Some(s) => s.canvas_frame(),
-            None => return,
-        };
-        self.pending_selection_snapshot = self.gpu.encode_ret("sel-undo-save", |encoder| {
+    /// Snapshot `rect` of the selection before an edit, for
+    /// [`commit_selection_undo`](Self::commit_selection_undo) to record once
+    /// the edit is done. `None` when there is no selection texture.
+    pub(crate) fn save_selection_for_undo(&mut self, rect: CanvasRect) -> Option<Snapshot> {
+        let frame = self.compositor.selection_state()?.canvas_frame();
+        self.gpu.encode_ret("sel-undo-save", |encoder| {
             self.region_scratch.save_region(
                 &self.gpu.device,
                 encoder,
@@ -816,26 +806,25 @@ impl DarklyEngine {
                 wgpu::TextureFormat::R8Unorm,
                 rect,
             )
-        });
+        })
     }
 
-    pub(crate) fn commit_selection_undo(&mut self, was_active: bool) {
-        if let Some(entry) = self.commit_selection_undo_entry() {
+    /// Record the edit since `snapshot` was saved as an undo step.
+    pub(crate) fn commit_selection_undo(&mut self, snapshot: Option<Snapshot>, was_active: bool) {
+        if let Some(entry) = self.commit_selection_undo_entry(snapshot) {
             self.push_undo(Box::new(SelectionAction::new(was_active, entry)));
         }
     }
 
-    /// Build the selection's GPU undo entry from the pending snapshot (paired
-    /// with a prior [`save_selection_for_undo`](Self::save_selection_for_undo))
-    /// without pushing an action. The entry covers exactly the saved rect.
-    /// Returns `None` if the snapshot or selection filter is missing.
+    /// Build the selection's GPU undo entry from `snapshot` (from
+    /// [`save_selection_for_undo`](Self::save_selection_for_undo)) without
+    /// pushing an action. The entry covers exactly the saved rect. Returns
+    /// `None` if the snapshot or selection filter is missing.
     pub(crate) fn commit_selection_undo_entry(
         &mut self,
+        snapshot: Option<Snapshot>,
     ) -> Option<crate::gpu::region_store::UndoRegionEntry> {
-        let Some(snap) = self.pending_selection_snapshot.take() else {
-            debug_assert!(false, "commit_selection_undo without a paired save");
-            return None;
-        };
+        let snap = snapshot?;
         let filter_id = match self.selection_modifier_id() {
             Some(id) => id,
             None => {

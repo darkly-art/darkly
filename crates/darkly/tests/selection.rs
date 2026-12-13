@@ -4,7 +4,7 @@
 //! Combines low-level GpuPaintTarget selection tests and engine-level selection tests.
 //! Run with: `cargo test -p darkly --test selection`
 
-use darkly::coord::CanvasRect;
+use darkly::coord::{CanvasPoint, CanvasRect};
 use darkly::document::SelectionMode;
 use darkly::engine::types::StrokeOp;
 use darkly::engine::DarklyEngine;
@@ -1240,4 +1240,78 @@ fn selection_modify_no_ops_without_selection() {
     engine.feather_selection(4.0);
     engine.antialias_selection();
     assert!(!engine.has_selection());
+}
+
+// ============================================================================
+// Undo across an asynchronous selection op
+// ============================================================================
+
+/// The selection at two probe points, the corner of an 8 px square at the
+/// origin and a point outside it: `(corner, outside)`, 255 selected.
+fn probe(engine: &DarklyEngine, w: u32) -> (u8, u8) {
+    match engine.test_readback_selection() {
+        Some(mask) if engine.has_selection() => (sel_at(&mask, w, 2, 2), sel_at(&mask, w, 20, 20)),
+        _ => (0, 0),
+    }
+}
+
+/// A magic wand lands frames after the click, when its readback does. An
+/// op run in between records its own undo step, and the wand's step,
+/// recorded when it lands, undoes back to that op's result: each undo walks
+/// back exactly one change.
+#[test]
+fn a_selection_op_between_a_wand_click_and_its_result_keeps_both_undo_steps() {
+    let (w, h) = (32, 32);
+    let mut engine = test_engine(w, h);
+    let layer = engine.add_raster_layer(None);
+    engine.select_rect(0.0, 0.0, 8.0, 8.0, SelectionMode::Replace, false, 0.0);
+    let square = probe(&engine, w);
+    assert_eq!(square, (255, 0));
+
+    // On the empty layer the wand selects the whole canvas.
+    engine.select_magic_wand(layer, CanvasPoint::new(24, 24), 50, SelectionMode::Replace);
+    engine.invert_selection();
+    let inverted = probe(&engine, w);
+    assert_eq!(inverted, (0, 255));
+    engine.test_flush_readbacks();
+    assert_eq!(probe(&engine, w), (255, 255), "the wand landed");
+
+    engine.undo();
+    assert_eq!(
+        probe(&engine, w),
+        inverted,
+        "one undo: back to the inverted square"
+    );
+    engine.undo();
+    assert_eq!(probe(&engine, w), square, "two undos: back to the square");
+}
+
+/// Two wand clicks before either lands: each lands as its own undo step,
+/// and two undos return to the selection from before both clicks. The two
+/// results can land in either order, so the steps are checked as a pair.
+#[test]
+fn two_quick_wand_clicks_keep_both_undo_steps() {
+    let (w, h) = (32, 32);
+    let mut engine = test_engine(w, h);
+    let layer = engine.add_raster_layer(None);
+    engine.select_rect(0.0, 0.0, 8.0, 8.0, SelectionMode::Replace, false, 0.0);
+    let square = probe(&engine, w);
+
+    // On the empty layer each wand covers the whole canvas: the first
+    // replaces the selection with it, the second subtracts it.
+    engine.select_magic_wand(layer, CanvasPoint::new(24, 24), 50, SelectionMode::Replace);
+    engine.select_magic_wand(layer, CanvasPoint::new(24, 24), 50, SelectionMode::Subtract);
+    engine.test_flush_readbacks();
+    let landed = probe(&engine, w);
+    engine.undo();
+    let one_undo = probe(&engine, w);
+    let mut steps = [landed, one_undo];
+    steps.sort();
+    assert_eq!(
+        steps,
+        [(0, 0), (255, 255)],
+        "each wand is its own step: the last one to land, then the other"
+    );
+    engine.undo();
+    assert_eq!(probe(&engine, w), square, "two undos: back to the square");
 }

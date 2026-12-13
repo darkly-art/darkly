@@ -61,15 +61,15 @@ Both eliminate the per-dab dispatch of the brush graph runner, the per-dab dab_p
 
 ### Catastrophic full re-render fallbacks (resolved)
 
-The investigation surfaced that early-in-stroke divergence indices in `[1..spacing-1]` had no preceding checkpoint and triggered full-stroke re-renders. A **`vi=0` anchor** in `CheckpointRing::compute_segment_boundaries` cut this from ~15 fallbacks per stroke to ~2.
+The investigation surfaced that early-in-stroke divergence indices in `[1..spacing-1]` had no preceding checkpoint and triggered full-stroke re-renders. A **`vi=0` anchor** in `CheckpointRing::compute_segment_boundaries` cut this from ~15 fallbacks per stroke to ~2. The stroke's baseline has since taken the anchor's place: it is a checkpoint below every slot that needs none, so no flush has to remember to lay one (see "Checkpoint Ring Invariants").
 
 The remaining mid-stroke fallbacks traced to two compounding defects, both since fixed:
 
-1. **`max_divergence_window` and `find_divergence` were not co-derived.** The Laplacian stabilizer advertised a bound (`iterations * 10 + 5`) that its detector did not respect; `find_divergence` could walk all the way to `Some(0)`. The ring's coverage invariant depends on the bound being a real ceiling on `tip_vi − div_idx`, not an aspirational one. The fix derives both from the relaxation's influence model (a Gauss-Seidel Laplacian sweep propagates backward by exactly one index, so `N` sweeps reach `N` indices back; plus the newly-interior previous tip adds one). `max_divergence_window = N + 1`, and `find_divergence` walks only this window: the bound is enforced by construction.
+1. **`max_divergence_window` and `find_divergence` were not co-derived.** The Laplacian stabilizer advertised a bound (`iterations * 10 + 5`) that its detector did not respect; `find_divergence` could walk all the way to `Some(0)`. The ring's checkpoint placement depends on the bound being a real ceiling on `tip_vi − div_idx`, not an aspirational one. The fix derives both from the relaxation's influence model (a Gauss-Seidel Laplacian sweep propagates backward by exactly one index, so `N` sweeps reach `N` indices back; plus the newly-interior previous tip adds one). `max_divergence_window = N + 1`, and `find_divergence` walks only this window: the bound is enforced by construction.
 
-2. **`pick_slot` evicted the lowest-`vi` slot unconditionally.** Once the ring filled, this destroyed the anchor below the divergence boundary; over time only slots near the tip survived, and a divergence reaching back to `tip − max_div` found no slot below it. The fix is anchor-protected min-gap eviction: the lowest-`vi` slot is protected while it is the sole slot satisfying `vi < tip − max_div`; among non-protected candidates, eviction picks the slot whose removal leaves the smallest worst consecutive gap. A `debug_assert!` after every save validates the coverage invariant.
+2. **`pick_slot` evicted the lowest-`vi` slot unconditionally.** Once the ring filled, this destroyed the anchor below the divergence boundary; over time only slots near the tip survived, and a divergence reaching back to `tip − max_div` found no slot below it. The fix is anchor-protected min-gap eviction: the lowest-`vi` slot is protected while it is the sole slot satisfying `vi < tip − max_div`; among non-protected candidates, eviction picks the slot whose removal leaves the smallest worst consecutive gap.
 
-A populated-ring `find_before(div_idx)` returning `None` is now impossible whenever the stabilizer's `max_divergence_window` bound holds. `full_rerender_events` counts only this case; the "initialization fallback" on the first divergence event of a stroke (an empty ring, or a divergence index of 0, which no slot can precede) is structurally unavoidable and cheap, so it is not counted.
+Coverage was then asserted after every save, as though it were a correctness property. It is not: a rewind with no slot before it replays from the stroke's baseline, which is correct, only slower. The assert also judged placements made under one window against a later, wider one (pressure settle widens the window as the tip advances, and a stroke's first frame can render a lone vertex under a window of zero), so it aborted the editor on strokes drawn faster than the display refreshed. It was removed in favour of the baseline floor below, and `full_rerender_events` now counts what the assert was after: a rewind that replays from the baseline although its window ends more than a spacing past the stroke's start (`CheckpointRestore::replays_needlessly`). Tests assert it stays zero.
 
 Stabilization retroactively reshapes a stroke as the artist draws. The tip is always pinned at the cursor (zero lag), but the path behind the pen continuously smooths (the "taffy" feel, like pulling a thread through honey).
 
@@ -135,7 +135,7 @@ Diffing against rendered positions rather than the previous event bounds how sta
 
 The result is defined as relaxing the whole polyline from its raw points after every batch, but a batch computes only the vertices the influence bound below says can change, from `N + 1` behind the previous tip. In a forward Gauss-Seidel sweep, vertex `i` after sweep `k` depends only on raw points `0..=i + k`, so vertex `len - N - 2` of a relaxed polyline depends only on `0..=len - 2`: no later point, nor retracting the provisional tip, changes it. Its per-sweep values are recorded and replayed as the next window's left neighbour. The windowed result is bit-identical to the from-scratch one, at `N x (M + N)` vertex updates for a batch of `M` vertices whatever the stroke's length: `N x (N + 1)` for one vertex, and never more than relaxing a batch's vertices one at a time. Relaxing the whole polyline every push made a long stroke at high strength lag further the longer it got; relaxing a window per vertex spent most of a headless stroke's CPU on polylines nothing rendered. A naive window that reads its left neighbour at its settled value is not equivalent: the from-scratch run reads that neighbour while it is still converging, and at `N = 160` the two differ by up to 17 px.
 
-Each stabilizer also reports `max_divergence_window()`: a *true* upper bound on how far behind the tip as it stood before a push that push can move a vertex. Measured from the earlier tip, the bound holds over any number of pushes, so the stroke engine's diff walks only the window behind the tip as last rendered, however many events arrived since. The checkpoint ring depends on this being a real ceiling: violating it breaks coverage and degrades re-render to `O(total_stroke)`. A debug assertion in the diff checks that nothing behind the window moved.
+Each stabilizer also reports `max_divergence_window()`: a *true* upper bound on how far behind the tip as it stood before a push that push can move a vertex. Measured from the earlier tip, the bound holds over any number of pushes, so the stroke engine's diff walks only the window behind the tip as last rendered, however many events arrived since. The checkpoint ring depends on this being a real ceiling: past it, no slot is laid deep enough, rewinds replay from the baseline, and re-render degrades to `O(total_stroke)`. A debug assertion in the diff checks that nothing behind the window moved.
 
 For Laplacian relaxation: a Gauss-Seidel sweep propagates backward by exactly one index (forward in-sweep updates do not move information backward). `N` sweeps reach `N` indices back. The previous tip (formerly pinned, now interior) is itself a perturbation, so the earliest possibly-divergent index is `len − 2 − N`, giving `max_divergence_window = N + 1`. The bound is conservative by one: the previous tip's first sweep reads only unchanged inputs, so `len − 1 − N` is the tight index. The windowed relaxation touches exactly the bounded range, so the bound is enforced by construction.
 
@@ -177,11 +177,11 @@ A ring buffer of 8 GPU texture slots, each holding the stroke buffer (and the te
 **Slot selection**: Anchor-protected min-gap eviction. When saving a new checkpoint and all 8 slots are occupied:
 
 - Sort slots by `vector_index`. The lowest-`vi` slot is the *anchor*.
-- The anchor is **protected** while it is the sole slot satisfying `vi < tip_vi − max_divergence_window`. Evicting it would drop the lower edge of the divergence window uncovered, forcing a full re-render fallback on the next deep divergence.
+- The anchor is **protected** while it is the sole slot satisfying `vi < tip_vi − max_divergence_window`. Evicting it would leave the deepest reachable divergence with only the baseline before it, so it would replay the whole stroke.
 - The anchor becomes **releasable** once the second-lowest slot also satisfies that strict inequality. The original anchor is now redundant; eviction is allowed.
 - Among non-protected candidates, the policy picks the slot whose removal leaves the smallest worst consecutive gap (sorted by `vi`). This keeps slot density even.
 
-A `debug_assert!` after every save checks the coverage invariant. Naive "evict the lowest" (the prior policy) destroys the anchor as soon as the ring fills and is what produced the residual ~2 mid-stroke fallbacks per stroke before the redesign.
+Naive "evict the lowest" (the prior policy) destroys the anchor as soon as the ring fills and is what produced the residual ~2 mid-stroke fallbacks per stroke before the redesign. A miss costs a replay from the baseline, never correctness, and the needless-replay counter reports it.
 
 **Invalidation**: When restoring from a checkpoint, only checkpoints **at or after the divergence index** are invalidated, not checkpoints after the restore point. This distinction is critical:
 
@@ -191,36 +191,28 @@ A `debug_assert!` after every save checks the coverage invariant. Naive "evict t
 
 ### Checkpoint Ring Invariants
 
-Two invariants (one for correctness, one for performance) together make full-stroke re-render fallback impossible by construction whenever the stabilizer's `max_divergence_window` bound holds.
+1. **Coverage (by construction).** Every divergence has a checkpoint before it. Below every slot sits the stroke's **baseline**, the scratch as the terminal's prologue leaves it before vertex 0: it needs no slot and is always there. `find_before(div_idx)` returns the newest valid slot below `div_idx`, or else the baseline, whose restore resets the whole scratch and replays from vertex 0. Correctness never depends on which slots survive.
 
-1. **Coverage (correctness).** After every save, there exists a valid slot with `vi < tip_vi − max_divergence_window`. That slot is what `find_before(div_idx)` returns for the worst-case `div_idx = tip_vi − max_divergence_window`; the slot's existence guarantees no fallback. The anchor-protected min-gap eviction policy in `pick_slot` is the load-bearing mechanism; it never evicts the sole anchor and never picks a victim that breaks the invariant. A `debug_assert!` after every save enforces it in debug builds.
-
-2. **Density (performance).** Consecutive valid slot gaps (sorted by `vi`) stay close to `spacing = max_divergence_window / 7`. The min-gap eviction picks the most-clustered slot, which keeps the layout even. Density bounds per-event re-render cost at roughly `spacing` dabs.
+2. **Density (performance policy).** What the slots buy is a short replay: a valid slot just below `tip_vi − max_divergence_window`, the deepest index the window lets a divergence reach, and consecutive slot gaps close to `spacing = max_divergence_window / 7`, which bound per-event re-render cost at roughly `spacing` dabs. The anchor-protected min-gap eviction in `pick_slot` keeps that layout as far as capacity allows. When it cannot, a rewind replays from the baseline, and `full_rerender_events` counts it (a rewind from the baseline whose window ended more than a spacing past the stroke's start), so tests can assert it never happens.
 
 3. **Scoped invalidation.** `invalidate_from(div_idx)`, not `invalidate_from(restore_point + 1)`. The stroke buffer content between the restore point and the divergence index is identical before and after the re-render (same raw positions → same dabs). Over-invalidating destroys these valid checkpoints, preventing the restore point from advancing toward the tip on subsequent frames. With scoped invalidation, the new checkpoints saved during segment-by-segment re-render survive the next frame, and the restore point converges toward the tip within a few frames of any disruption.
 
 ### Per-Frame Flow (`painting.rs`)
 
-A tablet event only feeds the stabilizer (`brush_stroke_to`). Each frame, and pen-up, runs `flush_stroke` once over every event since the last flush. The stroke's first flush runs the terminal's whole-scratch prologue, then the flush follows one of three paths:
+A tablet event only feeds the stabilizer (`brush_stroke_to`). Each frame, and pen-up, runs `flush_stroke` once over every event since the last flush. The stroke's first flush runs the terminal's whole-scratch prologue, then the flush follows one of two paths:
 
-**Divergence with checkpoint available:**
-1. `checkpoint_ring.find_before(div_idx)`: pick the best checkpoint and the region its rewind undoes (every dab after it)
-2. Reset that region to the terminal's baseline where the checkpoint's frame does not cover it (`begin_stroke` over the rect), then `checkpoint_ring.restore`: copy the region back from the checkpoint; one submission for both
-3. Truncate save points and restore engine render state
+**Divergence:**
+1. `checkpoint_ring.find_before(div_idx)`: pick the best checkpoint (a slot, or the baseline) and the region its rewind undoes (every dab after it)
+2. Reset what the checkpoint does not hold to the terminal's baseline (`StrokeEngine::reset_to_baseline`: the whole scratch for the baseline, the part of the region the slot's frame does not cover for a slot), then `checkpoint_ring.restore`: copy the region back from the slot; one submission for both
+3. Truncate save points and rewind engine render state (to the slot's, or to the stroke's start)
 4. Invalidate stale checkpoints and mark what their textures still equal
 5. Compute segment boundaries based on divergence window
 6. Render each segment and save a checkpoint at its boundary in the same submission (a copy recorded after the segment's pass reads the pass's result, so a save never submits on its own)
 7. Composite stroke buffer onto layer
 
-**Divergence without checkpoint (an emptied ring, or a divergence at index 0):**
-1. Clear stroke buffer entirely
-2. Reset render state and save points
-3. Full re-render from index 0 in segments, saving checkpoints along the way
-4. Composite
-
 **No divergence (strength 0, the stroke's first flush, or no rendered vertex moved):**
 1. Render the newly appended vertices, continuing from the engine's render state
-2. Save checkpoints in the same submissions, only when the stabilizer can diverge at all (`max_divergence_window > 0`): the first flush lays them across what it renders, from the `vi = 0` anchor up, even when it renders a single vertex; a later one saves at the tip if enough distance has passed since the newest
+2. Save checkpoints in the same submissions, only when a later render could still move a rendered vertex (`StrokeEngine::can_diverge`: the stabilizer reaches back, or pressure settle can still rewrite one), by `CheckpointRing::boundaries_after_append`: measured from the newest checkpoint, the baseline when the ring is empty, so a stroke's first render lays them across what it renders, tip included, even when it renders a single vertex; a later one saves at the tip if enough distance has passed since the newest slot
 3. Composite
 
 The pen-up flush takes the same paths but saves no checkpoint, since no later sample can diverge, and renders its range as one segment. It also redraws from the first vertex the lift-off rewrote, which the stroke engine reports beside the diff, since a change of pressure alone moves no vertex. A stroke no frame ran during, such as a headless embedder's, therefore costs the prologue, one segment and the commit at any strength, plus a submission per `MAX_DABS_PER_PHASE` dabs.

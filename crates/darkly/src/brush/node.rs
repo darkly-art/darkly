@@ -34,13 +34,13 @@ pub enum Lifecycle {
     /// terminals that don't touch the stroke scratch.
     None,
     /// Clear `scratch.write_view` to transparent. Used by terminals
-    /// whose source-over composite accumulates from zero (paint,
-    /// watercolor).
+    /// whose scratch accumulates from zero: paint and watercolor's
+    /// source-over composite, liquify's displacement field.
     ClearScratchToTransparent,
     /// Seed `scratch.write_texture` from `pre_stroke_texture` via
     /// `copy_texture_to_texture`. Used by terminals whose commit
     /// blits the whole scratch back onto the layer, so unchanged
-    /// pixels must reproduce the pre-stroke state (smudge, liquify).
+    /// pixels must reproduce the pre-stroke state (blur).
     SeedScratchFromPreStroke,
 }
 

@@ -388,25 +388,16 @@ impl DarklyEngine {
                 self.complete_copy(region, extent, selection, rich, pixels);
             }
             ReadbackContext::MagicWand {
-                was_active,
                 node_id,
                 seed_canvas,
                 tolerance,
                 mode,
                 extent,
             } => {
-                self.complete_magic_wand(
-                    was_active,
-                    node_id,
-                    seed_canvas,
-                    tolerance,
-                    mode,
-                    extent,
-                    pixels,
-                );
+                self.complete_magic_wand(node_id, seed_canvas, tolerance, mode, extent, pixels);
             }
-            ReadbackContext::AlphaToSelection { was_active, extent } => {
-                self.complete_alpha_to_selection(was_active, extent, pixels);
+            ReadbackContext::AlphaToSelection { extent } => {
+                self.complete_alpha_to_selection(extent, pixels);
             }
             ReadbackContext::ExportImage { width, height } => {
                 self.complete_export(width, height, pixels);

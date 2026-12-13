@@ -186,7 +186,6 @@ pub(crate) enum ReadbackContext {
         rich: Option<RichCopyMetadata>,
     },
     MagicWand {
-        was_active: bool,
         node_id: LayerId,
         seed_canvas: crate::coord::CanvasPoint,
         tolerance: u8,
@@ -197,7 +196,6 @@ pub(crate) enum ReadbackContext {
     /// Readback of a node's pixels for "alpha to selection": the completion
     /// handler projects their opacity into the selection.
     AlphaToSelection {
-        was_active: bool,
         /// Same coordinate-frame snapshot as `FloodFill::extent`.
         extent: crate::gpu::layer_readback::LayerReadbackExtent,
     },
@@ -473,11 +471,6 @@ pub struct DarklyEngine {
     /// readback context until the fill lands. A brush stroke keeps its
     /// pre-stroke pixels in its own stroke buffer instead.
     pub(crate) scratch_snapshot: Option<crate::gpu::region_store::Snapshot>,
-    /// Selection-texture snapshot held between `save_selection_for_undo` and
-    /// the matching `commit_selection_undo`. Some selection ops (magic wand,
-    /// mask-to-selection) save before an async readback and commit on
-    /// completion: the snapshot lives across that boundary.
-    pub(crate) pending_selection_snapshot: Option<crate::gpu::region_store::Snapshot>,
 
     // --- Brush Engine ---
     pub(crate) brush_pipelines: BrushPipelines,
@@ -706,11 +699,13 @@ pub struct DarklyEngine {
     /// per-event `BrushGpuContext` `+=`'s its drained counters into here.
     pub(crate) brush_perf: BrushPerfCounters,
 
-    /// Mid-stroke full re-render fallbacks during this stroke (the
-    /// per-engine counterpart to `brush_perf`; see [`BrushPerfCounters`]
-    /// docs on why this isn't a field there). Bumped in `painting.rs`
-    /// when the checkpoint ring's coverage invariant fails; surfaced
-    /// via `test_stroke_full_rerender_events`.
+    /// Needless full re-renders during this stroke (the per-engine
+    /// counterpart to `brush_perf`; see [`BrushPerfCounters`] docs on why
+    /// this isn't a field there): rewinds that replayed from the stroke's
+    /// baseline although the divergence window did not reach its start
+    /// ([`CheckpointRestore::replays_needlessly`](crate::brush::checkpoint_ring::CheckpointRestore::replays_needlessly)).
+    /// Bumped in `painting.rs`; surfaced via
+    /// `test_stroke_full_rerender_events`.
     pub(crate) brush_full_rerender_events: u32,
 
     /// Checkpoint rewinds attempted during this stroke: every stroke flush
@@ -815,7 +810,6 @@ impl DarklyEngine {
             region_scratch,
             paint_pipelines,
             scratch_snapshot: None,
-            pending_selection_snapshot: None,
             brush_pipelines,
             brush_stroke: None,
             last_stroke: None,
@@ -1477,10 +1471,10 @@ impl DarklyEngine {
         self.test_exact_divergence = true;
     }
 
-    /// Count of mid-stroke full-re-render fallbacks observed during the
-    /// most recent stroke. Used by integration tests to assert that the
-    /// checkpoint ring's coverage invariant kept fallback at zero across
-    /// a stroke.
+    /// Count of needless full re-renders during the most recent stroke:
+    /// rewinds that replayed from the baseline where a checkpoint could
+    /// have served. Integration tests assert it stays zero, which is how
+    /// the checkpoint ring's density policy is held to account.
     pub fn test_stroke_full_rerender_events(&self) -> u32 {
         self.brush_full_rerender_events
     }
