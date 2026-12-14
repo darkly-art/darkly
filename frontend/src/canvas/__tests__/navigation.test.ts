@@ -8,6 +8,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const { fakeApp } = vi.hoisted(() => {
     const fakeApp = {
         panX: 0, panY: 0, zoom: 1, rotation: 0,
+        // Identity screen↔plane: the gesture's pan correction is then a no-op,
+        // leaving rotation as the only thing these tests observe.
+        viewMatrices: new Float32Array([1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0]),
         toolCursor: null as string | null,
         requestFrame: () => {},
     };
@@ -46,6 +49,7 @@ function finger2(angleDeg: number): [number, number] {
 }
 
 beforeEach(() => {
+    vi.stubGlobal('window', { devicePixelRatio: 1 });
     fakeApp.panX = 0; fakeApp.panY = 0; fakeApp.zoom = 1; fakeApp.rotation = 0;
     fakeApp.toolCursor = null;
     nav.spaceHeld = false;

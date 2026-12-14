@@ -183,14 +183,19 @@ impl<S: Copy> Rect<S> {
     /// Snap a float AABB outward to integer pixels (floor the near edge, ceil
     /// the far edge) and intersect with `self` (the valid extent). Returns the
     /// tight integer sub-rect, or `None` if they don't overlap. The single home
-    /// for the float-footprint "clamp to extent" boilerplate. Inputs must be
-    /// finite.
+    /// for the float-footprint "clamp to extent" boilerplate. Total: corners
+    /// past the extent, infinities and spans wider than `i32` included, are
+    /// clamped to it before the cast, and a NaN corner yields `None`.
     pub fn clamp_f32(self, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<Rect<S>> {
+        if [x0, y0, x1, y1].iter().any(|v| v.is_nan()) {
+            return None;
+        }
+        let clamp = |v: f32, lo: i32, hi: i32| f64::from(v).clamp(f64::from(lo), f64::from(hi));
         Rect::from_corners(
-            x0.floor() as i32,
-            y0.floor() as i32,
-            x1.ceil() as i32,
-            y1.ceil() as i32,
+            clamp(x0, self.x0(), self.x1()).floor() as i32,
+            clamp(y0, self.y0(), self.y1()).floor() as i32,
+            clamp(x1, self.x0(), self.x1()).ceil() as i32,
+            clamp(y1, self.y0(), self.y1()).ceil() as i32,
         )
         .intersect(self)
     }
@@ -479,6 +484,30 @@ mod tests {
         let extent = r(0, 0, 100, 100);
         assert_eq!(extent.clamp_f32(500.0, 500.0, 550.0, 550.0), None);
         assert_eq!(extent.clamp_f32(-50.0, -50.0, -10.0, -10.0), None);
+    }
+
+    /// A span wider than `i32` can hold, infinite or not, still clamps to
+    /// the extent; a NaN corner is no rect at all.
+    #[test]
+    fn clamp_f32_is_total() {
+        let extent = r(0, 0, 100, 100);
+        let inf = f32::INFINITY;
+        assert_eq!(extent.clamp_f32(-inf, -inf, inf, inf), Some(extent));
+        assert_eq!(extent.clamp_f32(-3e9, -3e9, 3e9, 3e9), Some(extent));
+        assert_eq!(
+            extent.clamp_f32(10.0, -inf, inf, 20.0),
+            Some(r(10, 0, 90, 20))
+        );
+        let nan = f32::NAN;
+        for corners in [
+            [nan, 10.0, 50.0, 50.0],
+            [10.0, nan, 50.0, 50.0],
+            [10.0, 10.0, nan, 50.0],
+            [10.0, 10.0, 50.0, nan],
+        ] {
+            let [x0, y0, x1, y1] = corners;
+            assert_eq!(extent.clamp_f32(x0, y0, x1, y1), None, "{corners:?}");
+        }
     }
 
     #[test]

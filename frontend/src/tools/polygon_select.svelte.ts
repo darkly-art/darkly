@@ -1,7 +1,7 @@
 /**
  * Polygon select tool: vertices are placed with discrete clicks.
  * Companion to the freehand lasso; both commit through the same
- * `select_lasso` WASM bridge (vertex list → sdf_polygon).
+ * `select_lasso` WASM bridge (vertex list → `rasterize_polygon_r8`).
  *
  * Input semantics follow Krita's polygonal selection
  * (krita/libs/ui/tool/kis_tool_polyline_base.cpp):

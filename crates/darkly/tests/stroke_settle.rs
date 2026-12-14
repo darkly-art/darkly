@@ -64,13 +64,13 @@ fn x_at(i: usize) -> f32 {
 /// A comet drawn light to heavy: `n` events with pressure rising 0.1 to 1,
 /// then [`LET_UP`] more still travelling, their pressure set by `lift`.
 fn comet(n: usize, lift: Lift) -> Vec<StrokeOp> {
-    let rising = (0..n).map(|i| {
-        op(
-            x_at(i),
-            0.1 + 0.9 * i as f32 / (n - 1) as f32,
-            i as f64 * STEP_MS,
-        )
-    });
+    travel(n, |i| 0.1 + 0.9 * i as f32 / (n - 1) as f32, lift)
+}
+
+/// `n` events [`STEP_MS`] apart reading `pressure(i)`, then [`LET_UP`] more
+/// still travelling, their pressure set by `lift`.
+fn travel(n: usize, pressure: impl Fn(usize) -> f32, lift: Lift) -> Vec<StrokeOp> {
+    let pressed = (0..n).map(|i| op(x_at(i), pressure(i), i as f64 * STEP_MS));
     let last = (n - 1) as f64 * STEP_MS;
     let lifting = (1..=LET_UP).map(|k| {
         let pressure = match lift {
@@ -79,7 +79,7 @@ fn comet(n: usize, lift: Lift) -> Vec<StrokeOp> {
         };
         op(x_at(n - 1 + k), pressure, last + k as f64 * LET_UP_STEP_MS)
     });
-    rising.chain(lifting).collect()
+    pressed.chain(lifting).collect()
 }
 
 /// 80 events at full pressure, but for a dip to 0.5 over events 40 to 60,
@@ -121,13 +121,85 @@ fn engine(stabilize: f32) -> (DarklyEngine, LayerId) {
 /// `ops` as one stroke with a frame after every event, every rendered
 /// vertex re-rendered whenever it changes at all.
 fn frame_per_event(engine: &mut DarklyEngine, layer: LayerId, ops: &[StrokeOp]) {
+    framed(engine, layer, ops, |_| true);
+}
+
+/// `ops` as one stroke with a frame after each event `frame_after` picks,
+/// every rendered vertex re-rendered whenever it changes at all.
+fn framed(
+    engine: &mut DarklyEngine,
+    layer: LayerId,
+    ops: &[StrokeOp],
+    frame_after: impl Fn(usize) -> bool,
+) {
     engine.test_set_exact_divergence();
     engine.begin_stroke(layer).unwrap();
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
         engine.stroke_to(*op);
-        engine.render(0.0);
+        if frame_after(i) {
+            engine.render(0.0);
+        }
     }
     engine.end_stroke();
+}
+
+/// What drawing a stroke live cost, beside the same stroke headless.
+struct LiveCost {
+    full_rerenders: u32,
+    live_dabs: u64,
+    headless_dabs: u64,
+}
+
+/// An engine to draw strokes live and one to draw them headless, both at
+/// `stabilize`. Each stroke gets a fresh layer in each.
+struct LiveAndHeadless {
+    live: DarklyEngine,
+    headless: DarklyEngine,
+}
+
+impl LiveAndHeadless {
+    fn new(stabilize: f32) -> Self {
+        Self {
+            live: engine(stabilize).0,
+            headless: engine(stabilize).0,
+        }
+    }
+}
+
+/// `ops` drawn live with a frame after each event `frame_after` picks,
+/// asserted pixel-identical to the same stroke headless. Prediction is
+/// whatever the caller has configured; with it on, pass `compare: false`,
+/// since the live stroke then legitimately differs.
+fn live_against_headless(
+    what: &str,
+    engines: &mut LiveAndHeadless,
+    ops: &[StrokeOp],
+    frame_after: impl Fn(usize) -> bool,
+    compare: bool,
+) -> LiveCost {
+    let live = &mut engines.live;
+    let live_layer = live.add_raster_layer(None);
+    framed(live, live_layer, ops, frame_after);
+    let full_rerenders = live.test_stroke_full_rerender_events();
+    let live_dabs = live.test_stroke_total_dabs();
+    let whole = &mut engines.headless;
+    let whole_layer = whole.add_raster_layer(None);
+    headless(whole, whole_layer, ops);
+    let headless_dabs = whole.test_stroke_total_dabs();
+    if compare {
+        assert_same(
+            what,
+            "live",
+            readback(&mut engines.live, live_layer),
+            "headless",
+            readback(&mut engines.headless, whole_layer),
+        );
+    }
+    LiveCost {
+        full_rerenders,
+        live_dabs,
+        headless_dabs,
+    }
 }
 
 /// `ops` drawn at `stabilize` as `drawn`, with prediction off.
@@ -383,4 +455,152 @@ fn an_unstabilized_stroke_rewinds_only_for_its_ends() {
         "the pen-up never rewound"
     );
     assert_eq!(engine.test_stroke_full_rerender_events(), 0);
+}
+
+/// A pen sampling faster than the display refreshes puts several events in
+/// each frame. With no stabilizer, the stroke's first frame renders a lone
+/// vertex under a window of zero, which the window's settle term then widens
+/// back to vertex 1 once the start settles; the stroke must still rewind
+/// from a checkpoint, and draw what it draws headless.
+#[test]
+fn a_stroke_drawn_faster_than_frames_keeps_its_checkpoints() {
+    let _prediction = ConfigGuard::set(PREDICTION, 0.0);
+    let mut engines = LiveAndHeadless::new(0.0);
+    for every in [2, 3] {
+        let cost = live_against_headless(
+            &format!("a frame every {every} events"),
+            &mut engines,
+            &pressed(false),
+            |i| i % every == 0,
+            true,
+        );
+        assert_eq!(
+            cost.full_rerenders, 0,
+            "a frame every {every} events: a redraw replayed from the start"
+        );
+    }
+}
+
+/// A stroke at full pressure from touch-down, drawn with a frame per event,
+/// lets up at the end. Its pen-up rewind settles only the let-up, so it
+/// replays from a checkpoint near the end rather than redrawing the stroke.
+#[test]
+fn a_flat_start_let_up_rewinds_from_a_checkpoint() {
+    let _prediction = ConfigGuard::set(PREDICTION, 0.0);
+    let ops = travel(100, |_| 1.0, Lift::LetUp);
+    let cost = live_against_headless(
+        "flat start, let-up",
+        &mut LiveAndHeadless::new(0.0),
+        &ops,
+        |_| true,
+        true,
+    );
+    assert_eq!(
+        cost.full_rerenders, 0,
+        "the pen-up redraw replayed from the start"
+    );
+    assert!(
+        cost.live_dabs * 2 < cost.headless_dabs * 3,
+        "the pen-up redraw replayed most of the stroke: {} dabs live, {} headless",
+        cost.live_dabs,
+        cost.headless_dabs
+    );
+}
+
+/// Every way a stroke's events can fall into frames draws what the same
+/// events draw headless, at every strength, and no redraw replays from the
+/// start when a checkpoint could have served it. Headless rendering has no
+/// checkpoints, so this holds every rewind path against an oracle that
+/// shares none of their machinery.
+#[test]
+fn any_frame_cadence_draws_what_headless_does() {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    // Shapes known to lay no checkpoint in an earlier design, given
+    // explicitly; the rest are drawn at random.
+    let mut strokes: Vec<(Vec<StrokeOp>, Vec<bool>)> = vec![
+        (pressed(false), (0..80).map(|i| i % 2 == 0).collect()),
+        (
+            pressed(false),
+            (0..80).map(|i| i == 0 || i % 3 == 0).collect(),
+        ),
+        (
+            travel(40, |_| 1.0, Lift::LetUp),
+            (0..52).map(|_| true).collect(),
+        ),
+    ];
+    for _ in 0..6 {
+        let n = 6 + (next() % 40) as usize;
+        let flat_start = next() % 2 == 0;
+        let mut t = 0.0;
+        let mut y = 64.0f32;
+        let mut pressure = 0.2 + (next() % 80) as f32 / 100.0;
+        let ops = (0..n)
+            .map(|i| {
+                t += 1.0 + (next() % 20) as f64;
+                y += (next() % 5) as f32 - 2.0;
+                if !(flat_start && i < 15) {
+                    pressure = (pressure + (next() % 21) as f32 / 100.0 - 0.1).clamp(0.05, 1.0);
+                }
+                StrokeOp::BrushStroke {
+                    x: x_at(i),
+                    y,
+                    pressure,
+                    x_tilt: 0.0,
+                    y_tilt: 0.0,
+                    rotation: 0.0,
+                    tangential_pressure: 0.0,
+                    time_ms: t,
+                }
+            })
+            .collect();
+        let frames = (0..n).map(|_| next() % 3 == 0).collect();
+        strokes.push((ops, frames));
+    }
+    for (horizon, compare) in [(0.0, true), (10.0, false)] {
+        let _prediction = ConfigGuard::set(PREDICTION, horizon);
+        for stabilize in STRENGTHS {
+            let mut engines = LiveAndHeadless::new(stabilize);
+            for (k, (ops, frames)) in strokes.iter().enumerate() {
+                let what = format!("stroke {k}, stabilize {stabilize}, prediction {horizon} ms");
+                let cost = live_against_headless(&what, &mut engines, ops, |i| frames[i], compare);
+                assert_eq!(
+                    cost.full_rerenders, 0,
+                    "{what}: a redraw replayed from the start"
+                );
+            }
+        }
+    }
+}
+
+/// A pointer timestamp that runs backwards, mid-stroke and near the end,
+/// is held at the previous event's time, so the stroke draws live exactly as
+/// it draws headless, and its rewinds find checkpoints.
+#[test]
+fn a_timestamp_that_runs_backwards_draws_as_headless() {
+    let _prediction = ConfigGuard::set(PREDICTION, 0.0);
+    let mut ops = comet(60, Lift::LetUp);
+    let last = ops.len() - 1;
+    for (i, back_ms) in [(30, 30.0), (last - 2, 20.0)] {
+        if let StrokeOp::BrushStroke { time_ms, .. } = &mut ops[i] {
+            *time_ms -= back_ms;
+        }
+    }
+    for stabilize in STRENGTHS {
+        for every in [1, 2] {
+            let cost = live_against_headless(
+                &format!("stabilize {stabilize}, a frame every {every} events"),
+                &mut LiveAndHeadless::new(stabilize),
+                &ops,
+                |i| i % every == 0,
+                true,
+            );
+            assert_eq!(cost.full_rerenders, 0);
+        }
+    }
 }

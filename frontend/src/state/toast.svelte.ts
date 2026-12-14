@@ -1,3 +1,5 @@
+import { errorMessage } from '../lib/errors';
+
 export type ToastLevel = 'success' | 'info' | 'warning' | 'error';
 
 /** Optional actionable button rendered inside a toast (e.g. "Reload"). */
@@ -13,6 +15,9 @@ export interface ToastOptions {
     sticky?: boolean;
     /** Render a button that runs `onClick` when pressed. */
     action?: ToastAction;
+    /** The failure behind an error toast, logged in full (stack and `cause`
+     *  chain) beside the message. */
+    cause?: unknown;
 }
 
 interface Toast {
@@ -35,6 +40,13 @@ class ToastState {
     toasts = $state<Toast[]>([]);
 
     show(level: ToastLevel, message: string, opts: ToastOptions = {}) {
+        // Every error the artist is shown also reaches the console, so a
+        // terse toast is never the only record of what went wrong.
+        if (level === 'error') {
+            if (opts.cause === undefined) console.error('[toast]', message);
+            else console.error('[toast]', message, opts.cause);
+        }
+
         // A repeat replaces its predecessor rather than stacking beside it:
         // clicking three times on a layer that refuses paint is one complaint,
         // not three. Dropping the old entry also restarts the dismiss delay,
@@ -49,6 +61,12 @@ class ToastState {
             const ms = opts.durationMs ?? AUTO_DISMISS_MS[level];
             setTimeout(() => this.dismiss(id), ms);
         }
+    }
+
+    /** Show `summary` and what went wrong (`cause`, with its whole `cause`
+     *  chain) as an error toast, logging `cause` in full. */
+    error(summary: string, cause: unknown, opts: ToastOptions = {}) {
+        this.show('error', `${summary}: ${errorMessage(cause)}`, { ...opts, cause });
     }
 
     dismiss(id: number) {

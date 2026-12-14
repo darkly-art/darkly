@@ -257,14 +257,8 @@ impl DarklyEngine {
         }
         if reads_source {
             // Refresh the composite so the preview reflects the current
-            // document, even with no surface present yet (mirrors
-            // `start_export`).
-            self.compositor.render_offscreen(
-                &self.gpu.device,
-                &self.gpu.queue,
-                &mut self.doc,
-                self.isolated_node,
-            );
+            // document, even with no surface present yet.
+            self.refresh_composite();
         }
         let (w, h) = (
             self.compositor.canvas_width(),

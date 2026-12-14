@@ -6,7 +6,7 @@
 //! anchored in.
 
 use darkly::coord::CanvasRect;
-use darkly::engine::{DarklyEngine, SavePurpose};
+use darkly::engine::DarklyEngine;
 use darkly::gpu::context::GpuContext;
 use darkly::gpu::test_utils::test_device;
 use darkly::layer::LayerId;
@@ -68,21 +68,9 @@ fn px(buf: &[u8], stride: u32, x: u32, y: u32) -> [u8; 4] {
     [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
 }
 
-/// Drive an in-flight save to completion and hand back the zip bytes. Mirrors
-/// the engine's own save-flow tests: pump readbacks + render until
-/// `poll_save_result` yields.
+/// Save the document and hand back the `.darkly` zip bytes.
 fn save_to_zip(engine: &mut DarklyEngine) -> Vec<u8> {
-    engine
-        .start_save_document(SavePurpose::File)
-        .expect("save kicks off");
-    for _ in 0..32 {
-        engine.test_flush_readbacks();
-        engine.render(0.0);
-        if let Some(bundle) = engine.poll_save_result() {
-            return darkly::format::zip_io::assemble_zip(&bundle);
-        }
-    }
-    panic!("save did not complete within 32 frames");
+    darkly::format::zip_io::assemble_zip(&engine.test_save())
 }
 
 /// Every void layer's id, read out of the serialized layer tree, the same

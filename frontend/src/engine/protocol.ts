@@ -3,19 +3,32 @@ import { makeApi, type EngineApi, type EngineState, type RequestKind, type Trans
 
 export type { RequestKind, EngineApi };
 
-/** A protocol-level rejection envelope (`{ kind, message }`) thrown when a
- *  request can't be routed or decoded, or when a handler surfaces a domain
- *  error (the old `Result<_, JsError>` throw paths). */
-export interface EngineError {
+/** The `{ kind, message }` envelope the engine rejects a request with. */
+interface EngineErrorEnvelope {
     kind: 'unknown_request' | 'bad_payload' | 'engine_error';
     message: string;
+}
+
+/** A request the engine refused: it couldn't be routed or decoded, or its
+ *  handler surfaced a domain error. A real `Error`, so it carries a stack and
+ *  reads like any other failure; `message` is the engine's, verbatim. */
+export class EngineError extends Error {
+    readonly kind: EngineErrorEnvelope['kind'];
+    /** The request that failed, e.g. `poll_save_result`. */
+    readonly request: RequestKind;
+
+    constructor(request: RequestKind, envelope: EngineErrorEnvelope) {
+        super(envelope.message);
+        this.name = 'EngineError';
+        this.kind = envelope.kind;
+        this.request = request;
+    }
 }
 
 /** Default sink for `post()` rejections: a fire-and-forget request that fails
  *  surfaces here instead of being swallowed by a bare `void`. */
 export function reportEngineError(e: unknown): void {
-    const err = e as Partial<EngineError> | undefined;
-    console.error('[engine] request failed:', err?.kind ?? 'error', err?.message ?? e);
+    console.error('[engine] request failed:', e);
 }
 
 /** The request surface of the engine: `send` (awaited) and `post`
@@ -33,6 +46,8 @@ export interface EngineRequests {
 }
 
 interface Pending {
+    /** The request kind, named in the {@link EngineError} if it fails. */
+    kind: RequestKind;
     resolve: (value: any) => void;
     reject: (reason: EngineError) => void;
 }
@@ -42,7 +57,7 @@ interface RawResult {
     id: number;
     value?: unknown;
     bytes?: Uint8Array;
-    error?: EngineError;
+    error?: EngineErrorEnvelope;
 }
 
 interface DrainResult {
@@ -114,7 +129,7 @@ export class Engine {
     #request<T = any>(kind: RequestKind, payload: object = {}, bytes?: Uint8Array): Promise<T> {
         const id = this.nextId++;
         const promise = new Promise<T>((resolve, reject) => {
-            this.pending.set(id, { resolve, reject });
+            this.pending.set(id, { kind, resolve, reject });
         });
         this.handle.enqueue(id, kind, payload, bytes);
         this.armDrain();
@@ -181,7 +196,7 @@ export class Engine {
             if (!p) continue;
             this.pending.delete(r.id);
             if (r.error) {
-                p.reject(r.error);
+                p.reject(new EngineError(p.kind, r.error));
                 continue;
             }
             let value = r.value;

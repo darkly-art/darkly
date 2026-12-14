@@ -9,7 +9,7 @@
 //! Shape rasterization uses the shared SDF functions from `sdf.rs`: the
 //! engine's selection filter hands an SDF closure to [`rasterize_sdf_r8`],
 //! which evaluates it at each pixel center and writes coverage into the
-//! buffer. Freehand and polygon shapes take the scanline path
+//! buffer. Freehand and polygon shapes take exact-area scan conversion
 //! ([`rasterize_polygon_r8`]) instead, which needs no per-pixel distance.
 
 use crate::coord::WindowRect;
@@ -18,12 +18,12 @@ use crate::coord::WindowRect;
 // SDF rasterization
 // ---------------------------------------------------------------------------
 
-/// Result of rasterizing an SDF shape to a flat R8 buffer.
-/// Contains only the tight bounding region, not the full canvas.
+/// Result of rasterizing a selection shape to a flat R8 buffer.
+/// Contains only the tight bounding region, not the full window.
 pub struct RasterizedMask {
     /// R8 pixel data, `region_w * region_h` bytes.
     pub data: Vec<u8>,
-    /// Origin of the region in canvas coordinates.
+    /// Origin of the region in window-local coordinates.
     pub x: u32,
     pub y: u32,
     /// Dimensions of the region.
@@ -110,34 +110,44 @@ pub fn rasterize_sdf_r8(
 }
 
 // ---------------------------------------------------------------------------
-// Scanline polygon rasterization (no SDF)
+// Polygon scan conversion (no SDF)
 // ---------------------------------------------------------------------------
 
-/// Rasterize a polygon into a tight-bounds R8 buffer using scanline fill.
+/// Rasterize a polygon into a tight-bounds R8 buffer under the even-odd rule.
 ///
-/// O(height × edges + pixels): no per-pixel distance computation.
-/// Antialiasing uses 4× vertical supersampling.
+/// With `antialias`, each pixel holds the exact fraction of its unit square
+/// inside the polygon (a box filter). Without it, a pixel is 255 when its
+/// center is inside and 0 otherwise; a center exactly on a left edge is
+/// inside, and edges are half-open in y.
+///
+/// Edges are clipped to the output region in x, then swept one row at a time
+/// through a single accumulator row: each edge deposits signed (area, cover)
+/// into the cells it crosses, and a running sum along the row gives the
+/// winding integrated over each pixel, which is folded to even-odd coverage.
+/// The cell deposit follows font-rs's `Raster::draw_line` (Raph Levien,
+/// https://github.com/raphlinus/font-rs) and the even-odd fold follows
+/// FreeType's `ftgrays.c` (David Turner, Robert Wilhelm, Werner Lemberg,
+/// https://freetype.org). The fold is exact except in pixels holding windings
+/// of opposite sign, or 0 and 2, which only occur at self-intersections.
 pub fn rasterize_polygon_r8(
     canvas_width: u32,
     canvas_height: u32,
     vertices: &[[f32; 2]],
     antialias: bool,
 ) -> RasterizedMask {
+    let empty = RasterizedMask {
+        data: Vec::new(),
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
     if vertices.len() < 3 {
-        return RasterizedMask {
-            data: Vec::new(),
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        };
+        return empty;
     }
 
-    // Bounding box.
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     for v in vertices {
         min_x = min_x.min(v[0]);
         min_y = min_y.min(v[1]);
@@ -145,124 +155,173 @@ pub fn rasterize_polygon_r8(
         max_y = max_y.max(v[1]);
     }
 
-    // Tight output region: the margin-expanded vertex bbox clamped to the
-    // window. A polygon entirely off-window has no overlap, so `clamp_f32`
-    // yields `None` and the mask is empty.
-    let margin = if antialias { 1.0 } else { 0.0 };
+    // Coverage is zero outside the vertex bbox, so its outward snap clamped
+    // to the window is the tight region. A polygon entirely off-window has no
+    // overlap and yields an empty mask.
     let window = WindowRect::from_xywh(0, 0, canvas_width, canvas_height);
-    let region = match window.clamp_f32(
-        min_x - margin,
-        min_y - margin,
-        max_x + margin + 1.0,
-        max_y + margin + 1.0,
-    ) {
-        Some(r) => r,
-        None => {
-            return RasterizedMask {
-                data: Vec::new(),
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            }
-        }
+    let Some(region) = window.clamp_f32(min_x, min_y, max_x, max_y) else {
+        return empty;
     };
     let (x0, y0) = (region.x0() as u32, region.y0() as u32);
-    let (rw, rh) = (region.width, region.height);
-    let (x1, y1) = (x0 + rw, y0 + rh);
+    let (rw, rh) = (region.width as usize, region.height as usize);
 
-    let n = vertices.len();
-    let sub_samples: &[f32] = if antialias {
-        &[0.125, 0.375, 0.625, 0.875]
-    } else {
-        &[0.5]
-    };
-    let scale = if antialias {
-        255.0 / sub_samples.len() as f32
-    } else {
-        255.0
-    };
+    // Edges in region-local coordinates, clipped to the region in x.
+    let mut pieces = Vec::with_capacity(vertices.len());
+    let local = |v: [f32; 2]| [v[0] - x0 as f32, v[1] - y0 as f32];
+    let mut prev = local(vertices[vertices.len() - 1]);
+    for &v in vertices {
+        let cur = local(v);
+        clip_edge_x(prev, cur, rw as f32, rh as f32, &mut pieces);
+        prev = cur;
+    }
+    pieces.sort_unstable_by(|a, b| a.y_top.total_cmp(&b.y_top));
 
-    // Accumulator: one u8 per pixel for non-AA, one u16 per pixel for AA.
-    let mut accum = vec![0u16; (rw * rh) as usize];
-    let mut intersections = Vec::with_capacity(n / 2 + 4);
+    // Two cells past the region: a deposit at `x == rw` lands in `rw` and
+    // `rw + 1`, which no pixel reads.
+    let mut line = vec![0.0_f32; rw + 2];
+    let mut active: Vec<EdgePiece> = Vec::new();
+    let mut next = 0;
+    let mut data = vec![0u8; rw * rh];
+    for (y, out) in data.chunks_exact_mut(rw).enumerate() {
+        let (row_top, row_bottom) = (y as f32, y as f32 + 1.0);
+        while next < pieces.len() && pieces[next].y_top < row_bottom {
+            active.push(pieces[next]);
+            next += 1;
+        }
+        active.retain(|p| p.y_bottom > row_top);
 
-    for py in y0..y1 {
-        let local_y = (py - y0) as usize;
-
-        for &sub_offset in sub_samples {
-            let scan_y = py as f32 + sub_offset;
-
-            // Compute edge intersections with this scanline.
-            intersections.clear();
-            let mut j = n - 1;
-            for i in 0..n {
-                let yi = vertices[i][1];
-                let yj = vertices[j][1];
-
-                // Edge crosses scanline? (one endpoint strictly above, one at or below)
-                if (yi <= scan_y && yj > scan_y) || (yj <= scan_y && yi > scan_y) {
-                    let t = (scan_y - yi) / (yj - yi);
-                    let x = vertices[i][0] + t * (vertices[j][0] - vertices[i][0]);
-                    intersections.push(x);
+        for p in &active {
+            if antialias {
+                let (ya, yb) = (p.y_top.max(row_top), p.y_bottom.min(row_bottom));
+                if yb > ya {
+                    deposit_row_segment(&mut line, p.x_at(ya), p.x_at(yb), (yb - ya) * p.dir);
                 }
-                j = i;
-            }
-
-            // Sort intersections.
-            intersections.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
-
-            // Fill between pairs (even-odd rule).
-            for pair in intersections.as_chunks::<2>().0 {
-                let xl = pair[0];
-                let xr = pair[1];
-
-                // Integer pixel range fully inside the span.
-                // Clamp BOTH endpoints into `[x0, x1]` before the `as u32` cast.
-                // A span entirely off the left edge has a negative `xr`; without
-                // the lower clamp `(xr.floor() + 1) as u32` wraps to ~4 billion and
-                // the inner loop walks off `accum`. A fully-off span now yields a
-                // reversed (empty) range instead.
-                let px_start = (xl.ceil() as i32).clamp(x0 as i32, x1 as i32) as u32;
-                let px_end = (xr.floor() as i32 + 1).clamp(x0 as i32, x1 as i32) as u32;
-
-                for px in px_start..px_end {
-                    accum[local_y * rw as usize + (px - x0) as usize] += 1;
-                }
-
-                // Sub-pixel coverage at left edge.
-                if antialias {
-                    let left_px = (xl.floor() as i32).max(x0 as i32) as u32;
-                    if left_px < px_start && left_px >= x0 && left_px < x1 {
-                        // Fraction of pixel that's inside: right edge of pixel minus intersection x
-                        let coverage = (left_px as f32 + 1.0 - xl).clamp(0.0, 1.0);
-                        accum[local_y * rw as usize + (left_px - x0) as usize] +=
-                            (coverage * 1.0) as u16; // each sub-sample contributes fractionally
-                    }
-                    // Sub-pixel coverage at right edge.
-                    let right_px = (xr.floor() as i32).max(x0 as i32) as u32;
-                    if right_px >= px_end && right_px >= x0 && right_px < x1 {
-                        let coverage = (xr - right_px as f32).clamp(0.0, 1.0);
-                        accum[local_y * rw as usize + (right_px - x0) as usize] +=
-                            (coverage * 1.0) as u16;
-                    }
+            } else {
+                let cy = row_top + 0.5;
+                if p.y_top <= cy && cy < p.y_bottom {
+                    let c = (p.x_at(cy) - 0.5).ceil().clamp(0.0, rw as f32 + 1.0) as usize;
+                    line[c] += p.dir;
                 }
             }
         }
-    }
 
-    // Convert accumulator to R8.
-    let data: Vec<u8> = accum
-        .iter()
-        .map(|&v| (v as f32 * scale).round().min(255.0) as u8)
-        .collect();
+        let mut winding = 0.0;
+        for (px, &cell) in out.iter_mut().zip(&line) {
+            winding += cell;
+            *px = (even_odd(winding) * 255.0).round() as u8;
+        }
+        line.fill(0.0);
+    }
 
     RasterizedMask {
         data,
         x: x0,
         y: y0,
-        width: rw,
-        height: rh,
+        width: rw as u32,
+        height: rh as u32,
+    }
+}
+
+/// A non-horizontal polygon edge (or the part of one inside the region's x
+/// range), oriented top to bottom. `dir` is +1 for an edge that runs downward
+/// in the polygon's vertex order and -1 for one that runs upward.
+#[derive(Clone, Copy)]
+struct EdgePiece {
+    y_top: f32,
+    y_bottom: f32,
+    x_top: f32,
+    dx_dy: f32,
+    dir: f32,
+}
+
+impl EdgePiece {
+    fn x_at(&self, y: f32) -> f32 {
+        self.x_top + (y - self.y_top) * self.dx_dy
+    }
+}
+
+/// Split the edge `a -> b` where it crosses `x = 0` and `x = width`, clamp the
+/// parts outside into that strip, and append the parts that can affect a pixel
+/// of a `width x height` region. A part left of the strip becomes a vertical
+/// edge on `x = 0`, which leaves the running row sum over every pixel exactly
+/// as the unclipped part would; parts right of it, above it, or below it never
+/// reach a pixel and are dropped.
+fn clip_edge_x(a: [f32; 2], b: [f32; 2], width: f32, height: f32, out: &mut Vec<EdgePiece>) {
+    let dx = b[0] - a[0];
+    let mut cuts = [0.0, 1.0, 1.0, 1.0];
+    if dx != 0.0 {
+        for (slot, x) in cuts[1..3].iter_mut().zip([0.0, width]) {
+            let t = (x - a[0]) / dx;
+            if t > 0.0 && t < 1.0 {
+                *slot = t;
+            }
+        }
+    }
+    cuts.sort_unstable_by(f32::total_cmp);
+
+    let at = |t: f32| [(a[0] + t * dx).clamp(0.0, width), a[1] + t * (b[1] - a[1])];
+    for pair in cuts.windows(2) {
+        if pair[1] <= pair[0] {
+            continue;
+        }
+        let (p, q) = (at(pair[0]), at(pair[1]));
+        let (top, bottom, dir) = match p[1].total_cmp(&q[1]) {
+            std::cmp::Ordering::Equal => continue,
+            std::cmp::Ordering::Less => (p, q, 1.0),
+            std::cmp::Ordering::Greater => (q, p, -1.0),
+        };
+        if (top[0] >= width && bottom[0] >= width) || bottom[1] <= 0.0 || top[1] >= height {
+            continue;
+        }
+        out.push(EdgePiece {
+            y_top: top[1],
+            y_bottom: bottom[1],
+            x_top: top[0],
+            dx_dy: (bottom[0] - top[0]) / (bottom[1] - top[1]),
+            dir,
+        });
+    }
+}
+
+/// Deposit the part of an edge inside one pixel row, from `xa` to `xb` with
+/// signed height `dy`, as per-column (area, cover) cells. Within column `c` a
+/// part of height `h` whose mean x is `c + m` covers `h * (1 - m)` of pixel
+/// `c` and all of every pixel right of it, so `c` gets `h * (1 - m)` and
+/// `c + 1` gets the remaining `h * m` of the running sum.
+fn deposit_row_segment(line: &mut [f32], xa: f32, xb: f32, dy: f32) {
+    let width = (line.len() - 2) as f32;
+    let (xa, xb) = (xa.clamp(0.0, width), xb.clamp(0.0, width));
+    let (lo, hi) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+    let mut deposit = |c: usize, l: f32, r: f32, h: f32| {
+        let m = (l + r) * 0.5 - c as f32;
+        line[c] += h * (1.0 - m);
+        line[c + 1] += h * m;
+    };
+
+    let first = lo.floor() as usize;
+    if hi <= first as f32 + 1.0 {
+        deposit(first, lo, hi, dy);
+        return;
+    }
+    let dy_dx = dy / (hi - lo);
+    for c in first..hi.ceil() as usize {
+        let (l, r) = (lo.max(c as f32), hi.min(c as f32 + 1.0));
+        deposit(c, l, r, (r - l) * dy_dx);
+    }
+}
+
+/// Fold a winding integrated over a pixel into even-odd coverage: odd
+/// windings are inside, even ones outside, and fractions ramp between them.
+fn even_odd(winding: f32) -> f32 {
+    let w = winding.abs();
+    if w <= 1.0 {
+        return w;
+    }
+    let t = w % 2.0;
+    if t > 1.0 {
+        2.0 - t
+    } else {
+        t
     }
 }
 
@@ -775,6 +834,149 @@ mod tests {
         let mask = crate::mask::rasterize_polygon_r8(100, 100, &verts, true);
         assert!(mask.x + mask.width <= 100);
         assert!(mask.y + mask.height <= 100);
+    }
+
+    // --- rasterize_polygon_r8 coverage ---
+
+    use crate::mask::{rasterize_polygon_r8, RasterizedMask};
+
+    /// Window-local pixel of a tight-bounds mask; 0 outside its region.
+    fn at(mask: &RasterizedMask, x: i32, y: i32) -> u8 {
+        let (lx, ly) = (x - mask.x as i32, y - mask.y as i32);
+        if lx < 0 || ly < 0 || lx >= mask.width as i32 || ly >= mask.height as i32 {
+            return 0;
+        }
+        mask.data[(ly as u32 * mask.width + lx as u32) as usize]
+    }
+
+    /// The mask expanded to a full `w x h` window buffer.
+    fn full(mask: &RasterizedMask, w: u32, h: u32) -> Vec<u8> {
+        (0..h as i32)
+            .flat_map(|y| (0..w as i32).map(move |x| (x, y)))
+            .map(|(x, y)| at(mask, x, y))
+            .collect()
+    }
+
+    fn assert_near(actual: u8, expected: u8, what: &str) {
+        assert!(
+            actual.abs_diff(expected) <= 1,
+            "{what}: got {actual}, expected {expected} ±1"
+        );
+    }
+
+    const FRACTIONAL_SQUARE: [[f32; 2]; 4] = [
+        [10.25, 10.25],
+        [19.75, 10.25],
+        [19.75, 19.75],
+        [10.25, 19.75],
+    ];
+
+    #[test]
+    fn rasterize_polygon_r8_antialias_covers_partial_pixels() {
+        // Every edge cuts its pixel at 0.75 coverage, corners at 0.75^2. The
+        // vertical edges must ramp as well as the horizontal ones.
+        let mask = rasterize_polygon_r8(32, 32, &FRACTIONAL_SQUARE, true);
+        for (x, y) in [(10, 15), (19, 15), (15, 10), (15, 19)] {
+            assert_near(at(&mask, x, y), 191, &format!("edge ({x}, {y})"));
+        }
+        for (x, y) in [(10, 10), (19, 19)] {
+            assert_near(at(&mask, x, y), 143, &format!("corner ({x}, {y})"));
+        }
+        assert_eq!(at(&mask, 15, 15), 255);
+        for (x, y) in [(9, 15), (20, 15), (15, 9), (15, 20)] {
+            assert_eq!(at(&mask, x, y), 0, "outside ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn rasterize_polygon_r8_antialias_ramps_slanted_edges() {
+        // Both slanted sides cover 0.964 of their boundary pixel on row 15.
+        let verts = [[10.0, 2.0], [14.0, 2.0], [16.0, 30.0], [8.0, 30.0]];
+        let mask = rasterize_polygon_r8(32, 32, &verts, true);
+        let row: Vec<u8> = (8..16).map(|x| at(&mask, x, 15)).collect();
+        let expected = [0, 246, 255, 255, 255, 255, 246, 0];
+        for (i, (&a, &e)) in row.iter().zip(&expected).enumerate() {
+            assert_near(a, e, &format!("row 15 x = {} in {row:?}", 8 + i));
+        }
+        let area: f32 = mask.data.iter().map(|&v| v as f32 / 255.0).sum();
+        assert!((area - 168.0).abs() < 0.5, "area {area} != 168");
+    }
+
+    #[test]
+    fn rasterize_polygon_r8_integer_rect_matches_sdf_rect() {
+        // A pixel-aligned square covers exactly its 100 pixels in both modes,
+        // the same mask the rectangle selection rasterizes.
+        let verts = [[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]];
+        for aa in [true, false] {
+            let poly = rasterize_polygon_r8(32, 32, &verts, aa);
+            let rect = crate::mask::rasterize_sdf_r8(
+                32,
+                32,
+                (10, 10, 10, 10),
+                |x, y| crate::sdf::sdf_rect(x, y, 15.0, 15.0, 5.0, 5.0),
+                aa,
+                0.0,
+            );
+            assert_eq!(full(&poly, 32, 32), full(&rect, 32, 32), "antialias = {aa}");
+            assert_eq!(poly.data.iter().filter(|&&v| v == 255).count(), 100);
+        }
+    }
+
+    #[test]
+    fn rasterize_polygon_r8_binary_mode_samples_pixel_centers() {
+        let mask = rasterize_polygon_r8(32, 32, &FRACTIONAL_SQUARE, false);
+        for y in 0..32 {
+            for x in 0..32 {
+                let inside = (10..=19).contains(&x) && (10..=19).contains(&y);
+                assert_eq!(at(&mask, x, y), if inside { 255 } else { 0 }, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn rasterize_polygon_r8_even_odd_self_intersection() {
+        // A pentagram's center has winding 2: even-odd leaves it unselected.
+        let verts: Vec<[f32; 2]> = (0..5)
+            .map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + 4.0 * std::f32::consts::PI * i as f32 / 5.0;
+                [32.0 + 28.0 * a.cos(), 32.0 + 28.0 * a.sin()]
+            })
+            .collect();
+        for aa in [true, false] {
+            let mask = rasterize_polygon_r8(64, 64, &verts, aa);
+            assert_eq!(at(&mask, 32, 32), 0, "center, antialias = {aa}");
+            assert_eq!(at(&mask, 32, 10), 255, "top spike, antialias = {aa}");
+        }
+    }
+
+    #[test]
+    fn rasterize_polygon_r8_clipping_matches_unclipped() {
+        // A polygon hanging off the window must rasterize the visible part
+        // exactly as it would on a window large enough to hold all of it.
+        // Hanging off the left; off the right and bottom; off the top. A
+        // 150 px shift puts each one wholly inside a 400 x 400 window.
+        let cases = [
+            [[0.0, 0.0], [10.0, 0.0], [-100.0, 100.0]],
+            [[50.0, 50.0], [150.0, 60.0], [60.0, 150.0]],
+            [[50.0, -50.0], [150.0, 40.0], [40.0, 80.0]],
+        ];
+        let d = 150;
+        for verts in cases {
+            let shifted = verts.map(|[x, y]| [x + d as f32, y + d as f32]);
+            for aa in [true, false] {
+                let clipped = rasterize_polygon_r8(100, 100, &verts, aa);
+                let big = rasterize_polygon_r8(400, 400, &shifted, aa);
+                for y in 0..100 {
+                    for x in 0..100 {
+                        let (c, b) = (at(&clipped, x, y), at(&big, x + d, y + d));
+                        assert!(
+                            c.abs_diff(b) <= 1,
+                            "{verts:?} antialias = {aa} at ({x}, {y}): clipped {c}, unclipped {b}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // --- contour_polylines_r8 ---

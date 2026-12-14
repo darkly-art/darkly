@@ -105,8 +105,8 @@ class AutosaveScheduler {
     /**
      * Snapshot `inst` to OPFS if eligible. No-op when the tab is clean,
      * mid-stroke, already snapshotting, or (with `debounceMs`) snapshotted
-     * very recently. Swallows `SaveError::InProgress` (a manual save holds
-     * the slot) and transient failures; the next tick retries.
+     * very recently. Skips (and logs) `SaveError::InProgress` (a manual save
+     * holds the slot) and transient failures; the next tick retries.
      */
     async snapshot(inst: DarklyInstance, debounceMs = 0): Promise<void> {
         const engine = inst.engine;
@@ -124,11 +124,13 @@ class AutosaveScheduler {
 
         this.inFlight.add(inst.recoveryId);
         try {
-            const bytes = await produceDarklyBytes(inst, 'snapshot');
+            const { bytes } = await produceDarklyBytes(inst, 'snapshot');
             await writeSnapshot(sessionId, inst.recoveryId, bytes);
             this.lastSnapshotAt.set(inst.recoveryId, Date.now());
-        } catch {
-            // InProgress / transient: skip, the next tick retries.
+        } catch (e) {
+            // InProgress / transient: skip, the next tick retries. Logged so a
+            // snapshot that keeps failing is diagnosable rather than silent.
+            console.warn('[autosave] snapshot failed', e);
         } finally {
             this.inFlight.delete(inst.recoveryId);
         }

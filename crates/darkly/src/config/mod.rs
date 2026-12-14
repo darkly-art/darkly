@@ -599,6 +599,26 @@ mod tests {
         }
     }
 
+    /// Copy Merged is $mod+Shift+C where Krita and GIMP state it, and the
+    /// Photoshop overlay carries the same chord as a fallback. Clip Studio
+    /// Paint documents none, so neither it nor the agnostic layer binds it.
+    #[test]
+    fn copy_merged_is_bound_where_its_editor_binds_it() {
+        let mut presets: Vec<Option<&str>> = vec![None];
+        presets.extend(presets_gen::OVERLAYS.iter().map(|(name, _)| Some(*name)));
+        for preset in presets {
+            let raw: Vec<String> = preset_bindings(preset)
+                .get("copyMerged")
+                .map(|list| list.iter().map(|b| b.raw.clone()).collect())
+                .unwrap_or_default();
+            let expected: &[&str] = match preset {
+                Some("Krita" | "GIMP" | "Photoshop") => &["$mod+Shift+KeyC"],
+                _ => &[],
+            };
+            assert_eq!(raw, expected, "{preset:?}");
+        }
+    }
+
     #[test]
     fn user_wins_over_overlay_and_defaults() {
         reset_state();

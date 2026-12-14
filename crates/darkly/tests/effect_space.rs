@@ -9,7 +9,7 @@
 
 use darkly::document::MoveTarget;
 use darkly::engine::types::StrokeOp;
-use darkly::engine::{DarklyEngine, SavePurpose};
+use darkly::engine::DarklyEngine;
 use darkly::gpu::context::GpuContext;
 use darkly::gpu::params::ParamValue;
 use darkly::gpu::test_utils::*;
@@ -537,23 +537,14 @@ fn boundary_survives_save_load_round_trip() {
 /// rewriting `screen_space_count` in the manifest on the way out: the stand-in
 /// for a hand-edited or future-written file.
 fn save_to_zip(engine: &mut DarklyEngine, override_count: Option<u64>) -> Vec<u8> {
-    engine
-        .start_save_document(SavePurpose::File)
-        .expect("save kicks off");
-    for _ in 0..32 {
-        engine.test_flush_readbacks();
-        engine.render(0.0);
-        if let Some(mut bundle) = engine.poll_save_result() {
-            if let Some(count) = override_count {
-                let mut manifest: serde_json::Value =
-                    serde_json::from_slice(&bundle.manifest_json).expect("manifest parses");
-                manifest["screen_space_count"] = serde_json::json!(count);
-                bundle.manifest_json = serde_json::to_vec(&manifest).expect("manifest serializes");
-            }
-            return darkly::format::zip_io::assemble_zip(&bundle);
-        }
+    let mut bundle = engine.test_save();
+    if let Some(count) = override_count {
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&bundle.manifest_json).expect("manifest parses");
+        manifest["screen_space_count"] = serde_json::json!(count);
+        bundle.manifest_json = serde_json::to_vec(&manifest).expect("manifest serializes");
     }
-    panic!("save did not complete within 32 frames");
+    darkly::format::zip_io::assemble_zip(&bundle)
 }
 
 // ---------------------------------------------------------------------------

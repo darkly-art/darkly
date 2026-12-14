@@ -92,8 +92,7 @@ export async function placeSmartObjectFromBlob(blob: Blob, label: string): Promi
         app.requestFrame();
         return id;
     } catch (e) {
-        toast.show('error', `Failed to place ${label}`);
-        console.error('[place] smart object failed', e);
+        toast.show('error', `Failed to place ${label}`, { cause: e });
         return -1;
     }
 }

@@ -530,22 +530,6 @@ fn populate_kitchen_sink(engine: &mut DarklyEngine) {
     );
 }
 
-/// Pump the engine until a save completes. Caps iterations so a stuck
-/// readback fails the test rather than hanging.
-fn drive_save_to_completion(engine: &mut DarklyEngine) -> SaveBundle {
-    engine
-        .start_save_document(crate::engine::SavePurpose::File)
-        .expect("start save");
-    for _ in 0..32 {
-        engine.test_flush_readbacks();
-        engine.render(0.0);
-        if let Some(b) = engine.poll_save_result() {
-            return b;
-        }
-    }
-    panic!("save did not complete within 32 frames");
-}
-
 /// Coarse structural comparison: same canvas size, same number of
 /// raster layers, same number of groups, same number of filters,
 /// same document name, same veil count, same selection presence.
@@ -596,7 +580,7 @@ fn round_trip_kitchen_sink_document() {
     let mut original = kitchen_sink_engine(canvas_w, canvas_h);
     populate_kitchen_sink(&mut original);
 
-    let bundle = drive_save_to_completion(&mut original);
+    let bundle = original.test_save();
     let zip_bytes = assemble_zip(&bundle);
     let entries = unzip_entries(&zip_bytes).expect("kitchen-sink zip must be readable");
     assert!(
@@ -651,7 +635,7 @@ fn embedded_font_round_trips() {
     text.size = 32.0;
     engine.add_text_layer(text, 8.0, 8.0, [255, 255, 255, 255], None);
 
-    let bundle = drive_save_to_completion(&mut engine);
+    let bundle = engine.test_save();
     let manifest: crate::format::manifest::Manifest =
         serde_json::from_slice(&bundle.manifest_json).unwrap();
     assert!(
@@ -741,7 +725,7 @@ fn embedded_font_renders_the_same_after_reload() {
     );
 
     // Round-trip into a fresh engine that has only the embedded bytes.
-    let bundle = drive_save_to_completion(&mut engine);
+    let bundle = engine.test_save();
     let zip_bytes = assemble_zip(&bundle);
     let mut reloaded = kitchen_sink_engine(1, 1);
     reloaded
@@ -821,7 +805,7 @@ fn sub_canvas_mask_survives_save_load_round_trip() {
         "test setup: the mask must be sub-canvas; got {bounds_before:?}"
     );
 
-    let bundle = drive_save_to_completion(&mut original);
+    let bundle = original.test_save();
     let zip_bytes = assemble_zip(&bundle);
 
     let mut reloaded = kitchen_sink_engine(1, 1);
@@ -887,7 +871,7 @@ fn loaded_thumbnails_populate_without_a_first_edit() {
         .flat_map(|_| [255u8, 0, 0, 255])
         .collect();
     source.paste_image(canvas_w, canvas_h, &red, 0, 0, None);
-    let bundle = drive_save_to_completion(&mut source);
+    let bundle = source.test_save();
     let zip_bytes = assemble_zip(&bundle);
 
     let mut reloaded = kitchen_sink_engine(canvas_w, canvas_h);
@@ -930,15 +914,16 @@ fn loaded_thumbnails_populate_without_a_first_edit() {
 
 /// Loading a `.darkly` into a dirty engine clears the dirty flag: the
 /// loaded contents are the new "matches disk" baseline. The fresh
-/// staging doc constructed in `build_staging_document` starts with
-/// `dirty: false`, and the atomic swap installs it as-is.
+/// staging doc constructed in `build_staging_document` starts clean
+/// (nothing changed since its saved revision), and the atomic swap
+/// installs it as-is.
 #[test]
 fn dirty_flag_cleared_by_open() {
     let (canvas_w, canvas_h) = (32u32, 32u32);
 
     let mut original = kitchen_sink_engine(canvas_w, canvas_h);
     populate_kitchen_sink(&mut original);
-    let bundle = drive_save_to_completion(&mut original);
+    let bundle = original.test_save();
     let zip_bytes = assemble_zip(&bundle);
 
     let mut reloaded = kitchen_sink_engine(canvas_w, canvas_h);
@@ -1042,6 +1027,7 @@ fn synth_zip_from_manifest(manifest: &Manifest) -> Vec<u8> {
         composite_height: 1,
         composite_rgba: vec![0, 0, 0, 255],
         blobs: Vec::new(),
+        revision: 0,
     };
     assemble_zip(&bundle)
 }
@@ -1146,6 +1132,7 @@ fn refuse_missing_requires() {
         composite_height: 1,
         composite_rgba: vec![0, 0, 0, 255],
         blobs: Vec::new(),
+        revision: 0,
     };
     let bytes = assemble_zip(&bundle);
 
@@ -1379,7 +1366,7 @@ fn manifest_entry_bodies_are_opaque_to_central_code() {
     // doesn't require any central edit.
     let mut engine = kitchen_sink_engine(8, 8);
     let _layer = engine.add_raster_layer(None);
-    let bundle = drive_save_to_completion(&mut engine);
+    let bundle = engine.test_save();
     let manifest: Manifest = serde_json::from_slice(&bundle.manifest_json).unwrap();
 
     let raster_entry = manifest

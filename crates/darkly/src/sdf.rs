@@ -88,57 +88,6 @@ pub fn sdf_ellipse(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 
     f / grad_len
 }
 
-/// Signed distance to filled polygon. Negative inside, positive outside.
-///
-/// Uses the Inigo Quilez winding-number algorithm: computes minimum edge
-/// distance and determines inside/outside via ray-crossing parity.
-pub fn sdf_polygon(px: f32, py: f32, vertices: &[[f32; 2]]) -> f32 {
-    let n = vertices.len();
-    if n < 3 {
-        return f32::MAX;
-    }
-
-    // Initialize with squared distance to first vertex
-    let d0x = px - vertices[0][0];
-    let d0y = py - vertices[0][1];
-    let mut d_sq = d0x * d0x + d0y * d0y;
-    let mut s = 1.0_f32;
-
-    let mut j = n - 1;
-    for i in 0..n {
-        // Edge vector: v[j] - v[i]
-        let ex = vertices[j][0] - vertices[i][0];
-        let ey = vertices[j][1] - vertices[i][1];
-        // Vector from v[i] to point
-        let wx = px - vertices[i][0];
-        let wy = py - vertices[i][1];
-
-        // Closest point on edge segment
-        let dot_we = wx * ex + wy * ey;
-        let dot_ee = ex * ex + ey * ey;
-        let t = if dot_ee > 1e-12 {
-            (dot_we / dot_ee).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let bx = wx - ex * t;
-        let by = wy - ey * t;
-        d_sq = d_sq.min(bx * bx + by * by);
-
-        // Winding number: does edge cross the horizontal ray going right?
-        let c1 = py >= vertices[i][1];
-        let c2 = py < vertices[j][1];
-        let cross = ex * wy - ey * wx;
-        if (c1 && c2 && cross > 0.0) || (!c1 && !c2 && cross < 0.0) {
-            s = -s;
-        }
-
-        j = i;
-    }
-
-    s * d_sq.sqrt()
-}
-
 // ---------------------------------------------------------------------------
 // Coverage conversion
 // ---------------------------------------------------------------------------
@@ -281,53 +230,6 @@ mod tests {
     fn ellipse_outside() {
         let d = sdf_ellipse(20.0, 5.0, 5.0, 5.0, 10.0, 6.0);
         assert!(d > 0.0);
-    }
-
-    // --- sdf_polygon ---
-
-    #[test]
-    fn polygon_triangle_inside() {
-        let verts = [[0.0, 0.0], [10.0, 0.0], [5.0, 10.0]];
-        let d = sdf_polygon(5.0, 3.0, &verts);
-        assert!(
-            d < 0.0,
-            "point inside triangle should have negative SDF, got {d}"
-        );
-    }
-
-    #[test]
-    fn polygon_triangle_outside() {
-        let verts = [[0.0, 0.0], [10.0, 0.0], [5.0, 10.0]];
-        let d = sdf_polygon(0.0, 10.0, &verts);
-        assert!(
-            d > 0.0,
-            "point outside triangle should have positive SDF, got {d}"
-        );
-    }
-
-    #[test]
-    fn polygon_triangle_vertex() {
-        let verts = [[0.0, 0.0], [10.0, 0.0], [5.0, 10.0]];
-        let d = sdf_polygon(0.0, 0.0, &verts);
-        assert!(d.abs() < EPS, "distance at vertex should be ~0, got {d}");
-    }
-
-    #[test]
-    fn polygon_square_inside() {
-        let verts = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
-        let d = sdf_polygon(5.0, 5.0, &verts);
-        assert!(d < 0.0);
-        assert!(
-            (d - (-5.0)).abs() < EPS,
-            "center of 10x10 square: expected -5, got {d}"
-        );
-    }
-
-    #[test]
-    fn polygon_square_edge() {
-        let verts = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
-        let d = sdf_polygon(10.0, 5.0, &verts);
-        assert!(d.abs() < EPS, "on edge should be ~0, got {d}");
     }
 
     // --- sdf_coverage ---

@@ -155,7 +155,7 @@ impl DarklyEngine {
         // Carry the selection through: snapshot the full window, permute the
         // mask, commit the snapshot as the undo entry.
         let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
         let was_active = true;
         self.gpu.encode("canvas-xform-sel", |enc| {
             self.compositor.ortho_transform_selection(
@@ -165,7 +165,7 @@ impl DarklyEngine {
                 xform,
             );
         });
-        let entry = self.commit_selection_undo_entry()?;
+        let entry = self.commit_selection_undo_entry(snapshot)?;
         // The permuted mask invalidates the window-local bounds + cpu cache and
         // the marching ants; a readback repopulates them (and the ants).
         self.set_selection_pixel_bounds(None);

@@ -39,7 +39,7 @@ pub use load::LoadDocument;
 pub use pending_edit::EditSessionKind;
 pub use process_recording::{ProcessRecorder, RecordedFrame};
 pub use rendering::{PickSource, DEFAULT_THUMB_SIZE};
-pub use save::{SaveError, SaveJob, SavePurpose, SaveReadbackKind};
+pub use save::{SaveError, SaveJob, SaveReadbackKind};
 pub use types::{
     ClipboardExport, EngineState, LayerInfo, LayerTree, ModifierInfo, ParamInfo, StrokeOp,
 };
@@ -114,10 +114,12 @@ pub(crate) struct FilterPreview {
     pub mask: Option<wgpu::Texture>,
 }
 
-/// Deferred copy/cut: waiting for selection CPU cache to be populated.
-pub(crate) struct PendingCopy {
-    pub layer_id: LayerId,
-    pub is_cut: bool,
+/// One copy, cut or rich copy: what it reads, and the layer metadata its
+/// clip is promoted to a `LayerClipboard` with, if any. Travels with the copy
+/// from request to completion, deferred or not.
+pub(crate) struct CopyRequest {
+    pub source: clipboard::CopySource,
+    pub rich: Option<RichCopyMetadata>,
 }
 
 /// Layer metadata snapshot captured at `copy_layer_rich` time. Combined with
@@ -171,7 +173,7 @@ pub(crate) enum ReadbackContext {
         snapshot: crate::gpu::region_store::Snapshot,
     },
     ColorPick,
-    /// Readback of the part of a node a copy or cut reads; the completion
+    /// Readback of the part of a copy's source it reads; the completion
     /// handler projects it into the clip over the plane rect `region`.
     Copy {
         region: crate::coord::CanvasRect,
@@ -180,9 +182,10 @@ pub(crate) enum ReadbackContext {
         /// The selection over `region` at copy time, scaling the clip's
         /// coverage.
         selection: Option<Vec<u8>>,
+        /// The request's layer metadata, as `CopyRequest::rich`.
+        rich: Option<RichCopyMetadata>,
     },
     MagicWand {
-        was_active: bool,
         node_id: LayerId,
         seed_canvas: crate::coord::CanvasPoint,
         tolerance: u8,
@@ -193,7 +196,6 @@ pub(crate) enum ReadbackContext {
     /// Readback of a node's pixels for "alpha to selection": the completion
     /// handler projects their opacity into the selection.
     AlphaToSelection {
-        was_active: bool,
         /// Same coordinate-frame snapshot as `FloodFill::extent`.
         extent: crate::gpu::layer_readback::LayerReadbackExtent,
     },
@@ -469,11 +471,6 @@ pub struct DarklyEngine {
     /// readback context until the fill lands. A brush stroke keeps its
     /// pre-stroke pixels in its own stroke buffer instead.
     pub(crate) scratch_snapshot: Option<crate::gpu::region_store::Snapshot>,
-    /// Selection-texture snapshot held between `save_selection_for_undo` and
-    /// the matching `commit_selection_undo`. Some selection ops (magic wand,
-    /// mask-to-selection) save before an async readback and commit on
-    /// completion: the snapshot lives across that boundary.
-    pub(crate) pending_selection_snapshot: Option<crate::gpu::region_store::Snapshot>,
 
     // --- Brush Engine ---
     pub(crate) brush_pipelines: BrushPipelines,
@@ -656,16 +653,12 @@ pub struct DarklyEngine {
     /// Active live destructive-filter preview (the non-dimming modal), if any.
     pub(crate) filter_preview: Option<FilterPreview>,
     /// Pending copy/cut waiting for selection CPU cache.
-    pub(crate) pending_copy: Option<PendingCopy>,
+    pub(crate) pending_copy: Option<CopyRequest>,
 
     // --- Async readback ---
     pub(crate) readbacks: ReadbackScheduler<ReadbackContext>,
     /// Completed copy result: picked up by the frontend on the next poll.
     pub(crate) pending_copy_result: Option<ClipboardExport>,
-    /// Metadata snapshot captured at `copy_layer_rich` time. When the async
-    /// pixel readback completes, this snapshot is combined with the pixels
-    /// to build a `LayerClipboard` and stash it in `pending_layer_clip`.
-    pub(crate) pending_rich_metadata: Option<RichCopyMetadata>,
     /// Completed rich-copy result, ready for the frontend to drain. Holds
     /// the JSON-serialised `LayerClipboard` for transmission via the
     /// system clipboard's `web application/x-darkly-layer` custom MIME.
@@ -706,11 +699,13 @@ pub struct DarklyEngine {
     /// per-event `BrushGpuContext` `+=`'s its drained counters into here.
     pub(crate) brush_perf: BrushPerfCounters,
 
-    /// Mid-stroke full re-render fallbacks during this stroke (the
-    /// per-engine counterpart to `brush_perf`; see [`BrushPerfCounters`]
-    /// docs on why this isn't a field there). Bumped in `painting.rs`
-    /// when the checkpoint ring's coverage invariant fails; surfaced
-    /// via `test_stroke_full_rerender_events`.
+    /// Needless full re-renders during this stroke (the per-engine
+    /// counterpart to `brush_perf`; see [`BrushPerfCounters`] docs on why
+    /// this isn't a field there): rewinds that replayed from the stroke's
+    /// baseline although the divergence window did not reach its start
+    /// ([`CheckpointRestore::replays_needlessly`](crate::brush::checkpoint_ring::CheckpointRestore::replays_needlessly)).
+    /// Bumped in `painting.rs`; surfaced via
+    /// `test_stroke_full_rerender_events`.
     pub(crate) brush_full_rerender_events: u32,
 
     /// Checkpoint rewinds attempted during this stroke: every stroke flush
@@ -815,7 +810,6 @@ impl DarklyEngine {
             region_scratch,
             paint_pipelines,
             scratch_snapshot: None,
-            pending_selection_snapshot: None,
             brush_pipelines,
             brush_stroke: None,
             last_stroke: None,
@@ -860,7 +854,6 @@ impl DarklyEngine {
             pending_copy: None,
             readbacks: ReadbackScheduler::new(),
             pending_copy_result: None,
-            pending_rich_metadata: None,
             pending_layer_clip: None,
             last_picked_color: [0, 0, 0, 0],
             pending_export_result: None,
@@ -1248,12 +1241,7 @@ impl DarklyEngine {
     /// assert that a steady frame stays quiescent.
     #[cfg(any(test, feature = "testing"))]
     pub fn test_render_offscreen(&mut self) -> bool {
-        self.compositor.render_offscreen(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &mut self.doc,
-            self.isolated_node,
-        )
+        self.refresh_composite()
     }
 
     /// Blocking readback of the root composited canvas. For test assertions
@@ -1262,12 +1250,7 @@ impl DarklyEngine {
     /// compositor (no surface to present to).
     #[cfg(any(test, feature = "testing"))]
     pub fn test_readback_canvas(&mut self) -> Vec<u8> {
-        self.compositor.render_offscreen(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &mut self.doc,
-            self.isolated_node,
-        );
+        self.refresh_composite();
         let texture = self.compositor.composited_texture();
         let w = self.compositor.canvas_width();
         let h = self.compositor.canvas_height();
@@ -1488,10 +1471,10 @@ impl DarklyEngine {
         self.test_exact_divergence = true;
     }
 
-    /// Count of mid-stroke full-re-render fallbacks observed during the
-    /// most recent stroke. Used by integration tests to assert that the
-    /// checkpoint ring's coverage invariant kept fallback at zero across
-    /// a stroke.
+    /// Count of needless full re-renders during the most recent stroke:
+    /// rewinds that replayed from the baseline where a checkpoint could
+    /// have served. Integration tests assert it stays zero, which is how
+    /// the checkpoint ring's density policy is held to account.
     pub fn test_stroke_full_rerender_events(&self) -> u32 {
         self.brush_full_rerender_events
     }

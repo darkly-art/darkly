@@ -3,10 +3,10 @@
  * whether a host bridge is present (Electron) or not (web), and exposes
  * higher-level helpers (JSON, text, zip export) built on the interface.
  */
-import { zip } from 'fflate';
 import type { DarklyStorage, DirEntry } from './types';
 import { OpfsStorage } from './opfs';
 import { NodeFsStorage } from './node';
+import { zipEntries } from './zip';
 
 function pickImpl(): DarklyStorage {
     if (typeof window !== 'undefined' && window.electronAPI?.storage) {
@@ -103,12 +103,7 @@ export async function exportRootAsZip(): Promise<Blob> {
     for await (const [path, bytes] of walkFiles('')) {
         entries[path] = bytes;
     }
-    const data: Uint8Array = await new Promise((resolve, reject) => {
-        zip(entries, { level: 6 }, (err, out) => {
-            if (err) reject(err);
-            else resolve(out);
-        });
-    });
+    const data = await zipEntries(entries, { level: 6 });
     // BlobPart requires Uint8Array<ArrayBuffer>; fflate's callback gives us
     // <ArrayBufferLike> post-TS 5.7. The buffer is in fact freshly allocated
     // and non-shared. See fileHandle.ts::writeToHandle.

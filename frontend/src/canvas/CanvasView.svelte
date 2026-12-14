@@ -169,8 +169,7 @@
             // Kick the first frame
             inst.requestFrame();
         } catch (e) {
-            console.error("Failed to initialize Darkly:", e);
-            toast.show('error', `Failed to initialize: ${e instanceof Error ? e.message : e}`);
+            toast.error('Failed to initialize', e);
         } finally {
             // Up, or as up as it is going to get. Chrome that holds off during
             // the boot waits on this.

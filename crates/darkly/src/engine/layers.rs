@@ -1183,7 +1183,7 @@ impl DarklyEngine {
         {
             if v.frame.as_ref() != Some(&next) {
                 v.frame = Some(next);
-                self.doc.dirty = true;
+                self.doc.mark_changed();
             }
         }
     }
@@ -1680,14 +1680,20 @@ impl DarklyEngine {
         (self.doc.width, self.doc.height)
     }
 
-    /// True when the document has unsaved changes. Set sticky at the
-    /// [`crate::undo::UndoStack::push`] chokepoint; cleared on a
-    /// successful save (`poll_save_result`) or load (`open_document`
-    /// installs a fresh `dirty = false` doc). UI close-tab and
+    /// True when the document has unsaved changes: it has changed since the
+    /// revision last confirmed written ([`crate::document::Document::is_dirty`]).
+    /// A load installs a fresh, clean document. UI close-tab and
     /// `beforeunload` flows consult this to decide whether to prompt.
     #[handler]
     pub fn is_dirty(&self) -> bool {
-        self.doc.dirty
+        self.doc.is_dirty()
+    }
+
+    /// Record that the document as of `revision` (a save bundle's
+    /// [`crate::format::manifest::SaveBundle::revision`]) reached the
+    /// artist's file. See [`crate::document::Document::mark_saved`].
+    pub fn mark_saved(&mut self, revision: u64) {
+        self.doc.mark_saved(revision);
     }
 
     /// Snapshot the engine state the frontend mirrors. Cheap CPU reads; `render`
@@ -1715,7 +1721,7 @@ impl DarklyEngine {
     /// closing the tab would silently discard the recovered work).
     #[handler]
     pub fn mark_dirty(&mut self) {
-        self.doc.dirty = true;
+        self.doc.mark_changed();
     }
 
     /// Rename the document. Not undoable: renaming is a metadata change

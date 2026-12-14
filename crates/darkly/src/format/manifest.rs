@@ -204,6 +204,10 @@ pub struct SaveBundle {
     /// zip-relative path matching the corresponding `ManifestPixelRef::pixels`
     /// in the manifest.
     pub blobs: Vec<SaveBlob>,
+    /// The document revision this bundle captures. Passed back to
+    /// [`crate::document::Document::mark_saved`] once the bytes reach the
+    /// artist's file.
+    pub revision: u64,
 }
 
 /// One named raw-pixel entry inside a [`SaveBundle`].

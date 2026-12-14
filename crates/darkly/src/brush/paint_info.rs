@@ -185,8 +185,14 @@ impl StrokeRecord {
         }
     }
 
-    /// Append a raw pen event.
-    pub fn push(&mut self, info: PaintInformation) {
+    /// Append a raw pen event. Its time is held to at least the previous
+    /// event's, so the record's times never decrease whatever order the
+    /// source stamped them in: pressure settle and the stroke engine search
+    /// the record by time.
+    pub fn push(&mut self, mut info: PaintInformation) {
+        if let Some(last) = self.events.last() {
+            info.time = info.time.max(last.time);
+        }
         self.events.push(info);
     }
 
@@ -196,5 +202,25 @@ impl StrokeRecord {
 
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A timestamp that runs backwards is held at the previous event's, so
+    /// the record's times never decrease.
+    #[test]
+    fn record_times_never_decrease() {
+        let mut record = StrokeRecord::new([0.0; 4], String::new());
+        for time in [0.0, 0.01, 0.005, 0.02, 0.015, 0.03] {
+            record.push(PaintInformation {
+                time,
+                ..Default::default()
+            });
+        }
+        let times: Vec<f32> = record.events.iter().map(|e| e.time).collect();
+        assert_eq!(times, [0.0, 0.01, 0.01, 0.02, 0.02, 0.03]);
     }
 }

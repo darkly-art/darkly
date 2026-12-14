@@ -7,7 +7,6 @@
 //! Run with: `cargo test -p darkly --test text_layer --features testing -- --test-threads=1`
 
 use darkly::engine::DarklyEngine;
-use darkly::engine::SavePurpose;
 use darkly::format::manifest::Manifest;
 use darkly::gpu::context::GpuContext;
 use darkly::gpu::ortho_transform::OrthoXform;
@@ -24,23 +23,6 @@ fn test_engine(width: u32, height: u32) -> DarklyEngine {
     let (device, queue) = test_device();
     let gpu = GpuContext::new_headless(device, queue);
     DarklyEngine::new(gpu, width, height)
-}
-
-/// Drive an in-flight save to completion and hand back the bundle. Mirrors the
-/// engine's own save-flow tests: pump readbacks + render until `poll_save_result`
-/// yields.
-fn drive_save_to_completion(engine: &mut DarklyEngine) -> darkly::format::manifest::SaveBundle {
-    engine
-        .start_save_document(SavePurpose::File)
-        .expect("save kicks off");
-    for _ in 0..32 {
-        engine.test_flush_readbacks();
-        engine.render(0.0);
-        if let Some(bundle) = engine.poll_save_result() {
-            return bundle;
-        }
-    }
-    panic!("save did not complete within 32 frames");
 }
 
 /// Count non-transparent pixels in an RGBA buffer.
@@ -468,7 +450,7 @@ fn same_font_embedded_once() {
         .add_text_object(layer, b, 60.0, 4.0, [255, 255, 255, 255])
         .expect("second text object on the same layer");
 
-    let bundle = drive_save_to_completion(&mut engine);
+    let bundle = engine.test_save();
     let manifest: Manifest = serde_json::from_slice(&bundle.manifest_json).unwrap();
 
     assert_eq!(

@@ -455,14 +455,14 @@ impl DarklyEngine {
 
         let was_active = self.has_selection();
         let rect = self.selection_full_canvas_rect();
-        self.save_selection_for_undo(rect);
+        let snapshot = self.save_selection_for_undo(rect);
 
         self.clone_filter_pixels(id, dst);
         self.set_selection_active(true);
         self.set_selection_pixel_bounds(None);
         self.invalidate_selection_cpu_cache();
 
-        self.commit_selection_undo(was_active);
+        self.commit_selection_undo(snapshot, was_active);
         self.kick_selection_readback();
     }
 

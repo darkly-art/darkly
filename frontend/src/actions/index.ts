@@ -35,6 +35,8 @@ import { about } from '../state/about.svelte';
 import { commandPalette } from '../state/commandPalette.svelte';
 import { openCheatsheet } from '../ui/cheatsheet';
 import { links, openExternal } from '../links';
+import { pin, stillAt } from '../canvas/navigation.svelte';
+import { viewportCenter } from '../canvas/coordinates';
 
 /** Walk the layer tree to find a node by id. The layer tree is the
  *  JSON shape produced by `app.refreshLayerTree`, with `children` on
@@ -949,7 +951,11 @@ export function registerActions() {
         menuPath: ['View:10'],
         status: () => (app.mirrorH ? 'fa6-solid:check' : undefined),
         handler: () => {
+            // Flip about the viewport center, so the area in view stays in view.
+            const el = app.canvasEl;
+            const still = el && stillAt(viewportCenter(el), el);
             app.mirrorH = !app.mirrorH;
+            if (el && still) pin(still, el);
             app.requestFrame();
         },
     });

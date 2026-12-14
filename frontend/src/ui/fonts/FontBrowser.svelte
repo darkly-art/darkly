@@ -58,8 +58,7 @@
                     catalog = c;
                 })
                 .catch((e) => {
-                    console.error('[fonts] catalog load failed', e);
-                    toast.show('error', 'Failed to load the Google Fonts catalog');
+                    toast.show('error', 'Failed to load the Google Fonts catalog', { cause: e });
                 });
         }
     });
@@ -164,8 +163,7 @@
             onSelect(families[0]);
             onClose();
         } catch (e) {
-            console.error('[fonts] import failed', e);
-            toast.show('error', `Couldn't import ${font.family}`);
+            toast.show('error', `Couldn't import ${font.family}`, { cause: e });
         } finally {
             const next = new Set(importing);
             next.delete(font.family);

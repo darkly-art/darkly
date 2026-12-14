@@ -9,7 +9,7 @@ use super::{DarklyEngine, PendingUndoCommit, ReadbackContext};
 use crate::brush::checkpoint_ring::CheckpointRing;
 use crate::brush::gpu_context::{BrushGpuContext, BrushPerfCounters};
 use crate::brush::paint_info::PaintInformation;
-use crate::brush::stroke_engine::StrokeEngine;
+use crate::brush::stroke_engine::{BaselineReset, StrokeEngine};
 use crate::coord::CanvasRect;
 use crate::gpu::layer_readback;
 use crate::gpu::paint_target::{GpuPaintTarget, PaintPipelines};
@@ -693,6 +693,34 @@ impl DarklyEngine {
                     target_format,
                 );
             });
+            // The scratch grows zeroed, which is the baseline only for a
+            // terminal whose prologue clears it. Run the prologue over the
+            // area it gained so the scratch outside every dab still equals
+            // the baseline, whatever the terminal and the target's format.
+            // Before the stroke's first flush there is nothing to do: that
+            // flush runs the prologue over the whole scratch.
+            let setup = (stroke.engine.rendered_len() > 0)
+                .then(|| {
+                    stroke_gpu_setup(
+                        &self.gpu,
+                        &self.brush_pipelines,
+                        &self.compositor,
+                        &self.doc,
+                        self.brush_blend_mode,
+                        layer_id,
+                        stroke.conditions.view_rotation,
+                    )
+                })
+                .flatten();
+            if let Some(setup) = setup {
+                let mut gpu_ctx = setup.ctx(&mut stroke.buffer, "stroke-grow-baseline");
+                for gained in new_extent.subtract(Some(current_extent)) {
+                    stroke
+                        .engine
+                        .reset_to_baseline(&mut gpu_ctx, BaselineReset::Region(gained));
+                }
+                self.brush_perf += gpu_ctx.submit_final();
+            }
         }
 
         // The brush engine's bbox metadata (`save_points`, `checkpoint_ring`)
@@ -993,6 +1021,10 @@ impl DarklyEngine {
         // Vertices from `first_new` on have never been rendered; on the
         // stroke's first flush that is all of them.
         let first_new = engine.rendered_len();
+        // How far behind the last render's tip the diff below may find a
+        // moved vertex: the window as of that render, before this flush's
+        // events are fed.
+        let reach = engine.max_divergence_window();
         let div_idx = engine.take_divergence();
         let max_div = engine.max_divergence_window();
         let tip_vi = engine.stabilizer_len().saturating_sub(1);
@@ -1005,7 +1037,8 @@ impl DarklyEngine {
         }
 
         let (start_vi, mut boundaries) = if let Some(div_idx) = div_idx {
-            // Divergence: try checkpoint-based partial re-render.
+            // Divergence: rewind to the best checkpoint before it, a slot or
+            // the stroke's baseline.
             self.brush_rewinds += 1;
             #[cfg(any(test, feature = "testing"))]
             if self.test_full_rerender {
@@ -1014,109 +1047,58 @@ impl DarklyEngine {
             // Read before the save points are truncated below: the
             // region a rewind undoes is the footprint of every dab
             // after the checkpoint, under the history being discarded.
-            let found = self
+            let cp = self
                 .checkpoint_ring
                 .find_before(div_idx, &engine.save_points);
-
-            let start_vi = if let Some(cp) = found {
-                // Partial restore. Everything outside the rewound
-                // region already holds the checkpoint's state; inside
-                // it, the part the slot's frame does not cover is
-                // reset to the terminal's baseline, then the ring
-                // copies the covered part back. One submission for
-                // both.
-                {
-                    let mut gpu_ctx = setup.ctx(stroke_buffer, "brush-rewind");
-                    let reset = cp
-                        .reset
-                        .and_then(|r| paint_target.canvas_frame().canvas_to_layer_rect(r));
-                    if let Some(reset) = reset {
-                        engine.begin_stroke(&mut gpu_ctx, Some(reset));
-                    }
-                    // Stroke channels rewind with the scratch. A
-                    // channel left holding contributions from dabs
-                    // this rewind discarded would feed those values
-                    // back to the dabs replayed over the same pixels.
-                    let stroke = gpu_ctx
-                        .stroke
-                        .as_ref()
-                        .expect("a stroke setup's context carries stroke resources");
-                    let stroke_frame = stroke.scratch_frame();
-                    let channels = stroke.channel_textures();
-                    self.checkpoint_ring.restore(
-                        &mut gpu_ctx.encoder,
-                        &stroke_frame,
-                        &channels,
-                        &cp,
-                    );
-                    self.brush_perf += gpu_ctx.submit_final();
+            if cp.replays_needlessly(first_new.saturating_sub(1), reach) {
+                self.brush_full_rerender_events += 1;
+            }
+            // Everything outside the rewound region already holds the
+            // checkpoint's state. Reset what the checkpoint's textures do
+            // not hold to the terminal's baseline, then copy the rest back
+            // from them, in one submission.
+            {
+                let mut gpu_ctx = setup.ctx(stroke_buffer, "brush-rewind");
+                if let Some(reset) = cp.reset {
+                    engine.reset_to_baseline(&mut gpu_ctx, reset);
                 }
-                engine.save_points.truncate(cp.rewind.save_point_index + 1);
-                engine.restore_render_state(&cp.render_state);
-                // Only invalidate from the divergence point onward:
-                // checkpoints between the restore point and div_idx
-                // are still valid (the stroke buffer content there
-                // didn't change, only positions >= div_idx diverged).
-                self.checkpoint_ring.invalidate_from(div_idx, cp.rewind);
-                cp.vector_index + 1
-            } else {
-                // No checkpoint before divergence: full re-render from
-                // the terminal's whole-scratch prologue.
-                //
-                // Two cases here. If the ring had valid slots but none
-                // satisfied `vi < div_idx`, the coverage invariant has
-                // failed (the architectural defect the ring's eviction
-                // policy is designed to prevent). If the ring was
-                // empty, or `div_idx` is 0 (no index exists below it,
-                // so no slot could ever serve it), this is
-                // initialization: the first divergence event of the
-                // stroke, structurally unavoidable and cheap (`tip_vi`
-                // is small, so the re-render is short). Only the former
-                // is a "mid-stroke full re-render fallback" worth
-                // counting.
-                if div_idx > 0 && self.checkpoint_ring.has_any_valid() {
-                    self.brush_full_rerender_events += 1;
-                }
-                // Read before the save points are cleared: the slots now
-                // hold the baseline outside every dab discarded.
-                let discarded = engine
-                    .save_points
-                    .full_bbox()
-                    .unwrap_or(CanvasRect::empty());
-                {
-                    let mut gpu_ctx = setup.ctx(stroke_buffer, "brush-begin-stroke-rewind");
-                    engine.begin_stroke(&mut gpu_ctx, None);
-                    self.brush_perf += gpu_ctx.submit_final();
-                }
-                engine.reset_render_state();
-                self.checkpoint_ring.rewind_to_baseline(discarded);
-                0
-            };
-
+                // Stroke channels rewind with the scratch. A channel left
+                // holding contributions from dabs this rewind discarded
+                // would feed those values back to the dabs replayed over
+                // the same pixels.
+                let stroke = gpu_ctx
+                    .stroke
+                    .as_ref()
+                    .expect("a stroke setup's context carries stroke resources");
+                let stroke_frame = stroke.scratch_frame();
+                let channels = stroke.channel_textures();
+                self.checkpoint_ring
+                    .restore(&mut gpu_ctx.encoder, &stroke_frame, &channels, &cp);
+                self.brush_perf += gpu_ctx.submit_final();
+            }
+            engine
+                .save_points
+                .truncate(cp.rewind.save_point_index.map_or(0, |i| i + 1));
+            engine.rewind_render_state(cp.render_state.as_ref());
+            // Only invalidate from the divergence point onward: checkpoints
+            // between the restore point and div_idx are still valid (the
+            // stroke buffer content there didn't change, only positions
+            // >= div_idx diverged).
+            self.checkpoint_ring.invalidate_from(div_idx, cp.rewind);
             (
-                start_vi,
-                CheckpointRing::compute_segment_boundaries(start_vi, tip_vi, max_div),
+                cp.resume_vi,
+                CheckpointRing::compute_segment_boundaries(cp.resume_vi, tip_vi, max_div),
             )
         } else {
             // Nothing already rendered moved: render the appended vertices,
-            // continuing from the engine's render state. The stroke's first
-            // flush lays checkpoints across what it renders, from the `vi = 0`
-            // anchor up; a later one saves at the tip when enough has been
-            // appended since the newest checkpoint, to keep the ring fresh. A
-            // stabilizer with a zero divergence window can never report a
-            // rendered index, so it never restores and needs none.
-            let boundaries = if max_div == 0 {
-                Vec::new()
+            // continuing from the engine's render state, checkpointing them
+            // by the ring's rule. A stroke no later render can move needs
+            // no checkpoint.
+            let boundaries = if engine.can_diverge() {
+                self.checkpoint_ring
+                    .boundaries_after_append(first_new, tip_vi, max_div)
             } else {
-                match self.checkpoint_ring.newest_vector_index() {
-                    None => CheckpointRing::compute_segment_boundaries(first_new, tip_vi, max_div),
-                    Some(newest)
-                        if tip_vi.saturating_sub(newest) >= CheckpointRing::spacing(max_div) =>
-                    {
-                        vec![tip_vi]
-                    }
-                    Some(_) => Vec::new(),
-                }
+                Vec::new()
             };
             (first_new, boundaries)
         };
@@ -1130,11 +1112,8 @@ impl DarklyEngine {
         // at each boundary in its segment's submission.
         let mut seg_start = start_vi;
         for &boundary in &boundaries {
-            // Strict `<` (not `<=`): `compute_segment_boundaries`
-            // prepends a `vi=0` anchor when `start_vi=0`, and we
-            // need that single-vi segment `[0..=0]` to actually
-            // render + save its checkpoint rather than being
-            // skipped.
+            // `<`, not `<=`: a flush that renders a single vertex saves its
+            // checkpoint there, in a one-vertex segment.
             if boundary < seg_start || boundary > tip_vi {
                 continue;
             }

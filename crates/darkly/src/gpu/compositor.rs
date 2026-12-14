@@ -8,6 +8,7 @@ use crate::gpu::effect_layers::EffectInstance;
 use crate::gpu::histogram::HistogramPass;
 use crate::gpu::layer_content::{ContentBackends, LayerContent};
 use crate::gpu::overlay::ToolOverlay;
+use crate::gpu::paint_target::GpuPaintTarget;
 use crate::gpu::revisions::{Revisions, Tick};
 use crate::gpu::screen_run::ScreenRun;
 use crate::gpu::view::{PixelFilter, ViewTransform, DEFAULT_WORKSPACE_BG};
@@ -2695,6 +2696,17 @@ impl Compositor {
         self.group_state[&self.root_id].output_view()
     }
 
+    /// The root composite as a paint target: straight-alpha, exactly
+    /// window-sized, its texel (0, 0) at the plane position of `canvas`.
+    pub fn composite_target(&self, canvas: CanvasRect) -> GpuPaintTarget<'_> {
+        GpuPaintTarget::from_canvas_texture(
+            self.composited_texture(),
+            self.composited_view(),
+            self.accum_format(),
+            canvas,
+        )
+    }
+
     /// The present bind group for the half the root's composite currently
     /// lives in.
     pub(super) fn present_cache_bind_group(&self) -> &wgpu::BindGroup {
@@ -2986,7 +2998,12 @@ impl Compositor {
 
         queue.submit(std::iter::once(encoder.finish()));
 
-        debug_assert_eq!(
+        // A composite that bumped its own inputs would reschedule itself
+        // every frame: a performance failure the next frame survives, so it
+        // is checked across the whole test suite and never in a shipped
+        // build.
+        #[cfg(any(test, feature = "testing"))]
+        assert_eq!(
             self.revisions.latest_composite_input(),
             composite_input_at_capture,
             "a composite must not bump its own inputs: only `targets` may move during the walk"
